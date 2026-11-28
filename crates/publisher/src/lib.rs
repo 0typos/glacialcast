@@ -3152,7 +3152,10 @@ fn run_pipewire_loop(
             }
             let size = user_data.format.size();
             let framerate = user_data.format.framerate();
-            if size.width != user_data.expected_width || size.height != user_data.expected_height {
+            if !negotiated_size_matches_source(
+                (user_data.expected_width, user_data.expected_height),
+                (size.width, size.height),
+            ) {
                 let message = format!(
                     "portal selected {}x{} node {node_id}, but PipeWire negotiated {}x{}; refusing likely wrong source",
                     user_data.expected_width, user_data.expected_height, size.width, size.height
@@ -3571,7 +3574,10 @@ fn run_pipewire_video_loop(
                 return;
             }
             let size = user_data.format.size();
-            if size.width != user_data.expected_width || size.height != user_data.expected_height {
+            if !negotiated_size_matches_source(
+                (user_data.expected_width, user_data.expected_height),
+                (size.width, size.height),
+            ) {
                 let message = format!(
                     "portal selected {}x{} node {node_id}, but PipeWire video negotiated {}x{}; refusing likely wrong source",
                     user_data.expected_width, user_data.expected_height, size.width, size.height
@@ -5077,6 +5083,24 @@ fn format_prop_pairs(props: &[(String, String)]) -> String {
     entries.join(", ")
 }
 
+/// Whether a negotiated PipeWire buffer size is the compositor-reported source under one uniform
+/// scale, checked before any frame of a newly negotiated stream is accepted.
+///
+/// Compositors report the logical size while buffers carry physical pixels, so a 2160x3840 output
+/// at scale 1.3 is announced as 1661x2953. A different aspect still marks a wrong source.
+fn negotiated_size_matches_source(expected: (u32, u32), negotiated: (u32, u32)) -> bool {
+    let (expected_width, expected_height) = (u64::from(expected.0), u64::from(expected.1));
+    let (width, height) = (u64::from(negotiated.0), u64::from(negotiated.1));
+    // Rounding each logical dimension by up to one pixel moves the cross product by at most the
+    // opposite negotiated dimension.
+    let aspect_error = (width * expected_height).abs_diff(height * expected_width);
+    expected_width > 0
+        && expected_height > 0
+        && width > 0
+        && height > 0
+        && aspect_error <= width + height
+}
+
 struct PipewireUserData {
     /// Frame size the encoder wants, used to shrink during readback.
     target_width: u32,
@@ -5567,6 +5591,21 @@ mod tests {
         assert_eq!(parse_update_rate("15").unwrap(), 15.0);
         assert!(parse_update_rate("0.25").is_err());
         assert!(parse_update_rate("16").is_err());
+    }
+
+    #[test]
+    fn fractionally_scaled_output_is_not_refused_as_wrong_source() {
+        // niri reports these 3840x2160 outputs at scale 1.3 as 1661x2953 (rotated) and 2953x1661.
+        assert!(negotiated_size_matches_source((1661, 2953), (2160, 3840)));
+        assert!(negotiated_size_matches_source((2953, 1661), (3840, 2160)));
+        assert!(negotiated_size_matches_source((1920, 1080), (1920, 1080)));
+    }
+
+    #[test]
+    fn source_with_another_aspect_is_still_refused() {
+        assert!(!negotiated_size_matches_source((1661, 2953), (3840, 2160)));
+        assert!(!negotiated_size_matches_source((1920, 1080), (1280, 1024)));
+        assert!(!negotiated_size_matches_source((1920, 1080), (0, 0)));
     }
 
     #[test]
