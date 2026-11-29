@@ -171,6 +171,8 @@ pub(super) async fn run_native_client(
     let mut stream = tokio::time::timeout(NETWORK_TIMEOUT, TcpStream::connect(&endpoint))
         .await
         .context("publisher relay connection timed out")??;
+    // Each object waits for its acknowledgement; Nagle would add a delayed ACK to every one.
+    stream.set_nodelay(true)?;
     let known_path = state_dir.join("known-relays.bin");
     let explicit_pin = stream_identity.client.ingest_server_key;
     let expected = explicit_pin.or(KnownRelays::open(&known_path)?.get(&endpoint)?);

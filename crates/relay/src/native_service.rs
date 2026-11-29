@@ -1037,6 +1037,12 @@ impl NativeRelayService {
                 }
                 accepted = listener.accept() => {
                     let (stream, peer) = accepted.context("accepting native relay connection")?;
+                    // Every record is a request or its acknowledgement; Nagle would hold each
+                    // one for the peer's delayed ACK, about 40 ms per object.
+                    if let Err(error) = stream.set_nodelay(true) {
+                        tracing::warn!(?error, %peer, "native relay connection refused TCP_NODELAY");
+                        continue;
+                    }
                     let Ok(permit) = self.inner.connections.clone().try_acquire_owned() else {
                         tracing::warn!(%peer, "native relay connection limit reached");
                         drop(stream);

@@ -1125,6 +1125,7 @@ async fn connect(profile: &ConnectionProfile) -> Result<NoiseSocket<TcpStream>> 
         .await
         .context("viewer relay connection timed out")?
         .with_context(|| format!("connecting to {}", profile.endpoint))?;
+    stream.set_nodelay(true)?;
     let expected = if let Some(pin) = profile.explicit_pin {
         Some(pin)
     } else {

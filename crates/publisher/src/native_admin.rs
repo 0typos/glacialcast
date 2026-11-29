@@ -796,6 +796,7 @@ async fn connect(profile: &Profile) -> Result<(NoiseSocket<TcpStream>, [u8; 32])
     let mut stream = tokio::time::timeout(NETWORK_TIMEOUT, TcpStream::connect(&profile.relay))
         .await
         .context("publisher relay connection timed out")??;
+    stream.set_nodelay(true)?;
     let known_path = profile.state_dir.join("known-relays.bin");
     let expected = profile
         .pin
