@@ -289,7 +289,7 @@ pub(super) async fn run_native_client(
     let duration =
         ((MEDIA_TIMESCALE as f64 / args.fps).round() as u64).clamp(1, u64::from(u32::MAX)) as u32;
     let mut sequence = committed;
-    let mut timestamp = 0u64;
+    let mut last_timestamp = None;
     let mut frame_index = 0u64;
     let mut next_frame = Some(first);
     let mut group_id = 0u64;
@@ -362,6 +362,8 @@ pub(super) async fn run_native_client(
                 }
             }
         };
+        let timestamp = media_timestamp(glacialcast_protocol::now_ms(), last_timestamp);
+        last_timestamp = Some(timestamp);
         let encoded = encoder.encode(frame, starts_group).await?;
         if starts_group && !encoded.keyframe {
             anyhow::bail!("H.264 key group did not begin with an IDR");
@@ -494,7 +496,6 @@ pub(super) async fn run_native_client(
             replace_stream_key_history(&history_path, stream_id, &key_history)?;
         }
         frame_index = frame_index.saturating_add(1);
-        timestamp = timestamp.saturating_add(u64::from(duration));
     }
     }
     .await;
@@ -502,6 +503,18 @@ pub(super) async fn run_native_client(
     // however publication ended, or each restart would retain one group beyond the byte limit.
     let saved = replace_stream_key_history(&history_path, stream_id, &key_history);
     published.and(saved)
+}
+
+/// Presentation time of a frame captured at `now_ms`: 90 kHz ticks since the Unix epoch.
+///
+/// A wall-clock origin lets a viewer with a synchronized clock measure capture-to-display delay
+/// and keeps times comparable across streams and reconnects. The result is strictly after
+/// `previous` even when the wall clock steps back, so one run never repeats a time.
+fn media_timestamp(now_ms: i64, previous: Option<u64>) -> u64 {
+    let wall = u64::try_from(now_ms)
+        .unwrap_or(0)
+        .saturating_mul(MEDIA_TIMESCALE / 1_000);
+    previous.map_or(wall, |previous| wall.max(previous.saturating_add(1)))
 }
 
 trait IdentityPublicExt {
@@ -575,6 +588,23 @@ fn normalize_endpoint(endpoint: &str) -> String {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn media_time_counts_90khz_ticks_from_the_unix_epoch() {
+        assert_eq!(media_timestamp(1_000, None), 90_000);
+        assert_eq!(media_timestamp(1_067, Some(90_000)), 96_030);
+    }
+
+    #[test]
+    fn media_time_never_repeats_when_the_wall_clock_steps_back() {
+        let before_step = media_timestamp(10_000, None);
+        let after_step = media_timestamp(9_000, Some(before_step));
+        assert_eq!(
+            after_step,
+            before_step + 1,
+            "a stream's presentation times must stay strictly increasing"
+        );
+    }
 
     #[test]
     fn stable_stream_ids_are_label_and_publisher_specific() {
