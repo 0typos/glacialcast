@@ -50,7 +50,7 @@ function tile(id) {
   figure.append(canvas, caption);
   grid.append(figure);
   stream = { figure, canvas, context: canvas.getContext('2d'), name, stats, decoder: null, config: null,
-             needKey: true, frames: 0, bytes: 0 };
+             needKey: true, frames: 0, bytes: 0, delay: NaN };
   streams.set(id, stream);
   const count = streams.size;
   grid.style.setProperty('--columns', count <= 1 ? 1 : count <= 4 ? 2 : 3);
@@ -88,6 +88,9 @@ function configure(stream, config) {
       }
       stream.context.drawImage(frame, 0, 0);
       stream.frames++;
+      // Publisher times are wall-clock; the difference is capture-to-display delay when both
+      // clocks are synchronized.
+      stream.delay = Date.now() - frame.timestamp / 1000;
       frame.close();
     },
     error(error) { stream.needKey = true; say('decoder: ' + error.message, true); },
@@ -115,7 +118,7 @@ function accept(id, kind, key, timestamp, payload) {
   stream.bytes += payload.length;
   stream.decoder.decode(new EncodedVideoChunk({
     type: key ? 'key' : 'delta',
-    timestamp: Math.round(timestamp * 1e6 / 90000),
+    timestamp: Math.round(timestamp / 0.09), // 90 kHz ticks to microseconds
     data,
   }));
 }
@@ -153,7 +156,9 @@ async function read(reader) {
 setInterval(() => {
   for (const stream of streams.values()) {
     const size = stream.canvas.width ? `${stream.canvas.width}x${stream.canvas.height} ` : '';
-    stream.stats.textContent = `${size}${stream.frames} fps ${Math.round(stream.bytes * 8 / 1000)} kbit/s`;
+    // A stream recorded before wall-clock times, or a skewed clock, has no meaningful delay.
+    const delay = stream.delay >= 0 && stream.delay < 3600e3 ? ` ${Math.round(stream.delay)} ms` : '';
+    stream.stats.textContent = `${size}${stream.frames} fps ${Math.round(stream.bytes * 8 / 1000)} kbit/s${delay}`;
     stream.frames = 0;
     stream.bytes = 0;
   }
