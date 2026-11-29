@@ -1033,6 +1033,13 @@ struct CursorBitmapState {
     last_sent_timestamp: Option<u64>,
 }
 
+impl CursorBitmapState {
+    /// Makes the next cursor event carry the image again; used when a key group starts.
+    fn resend_image(&mut self) {
+        self.last_sent_timestamp = None;
+    }
+}
+
 fn is_fatal_publisher_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         let message = cause.to_string();
@@ -1648,6 +1655,8 @@ impl NativePipewireCapture {
         };
         let frame = next_raw_frame(
             latest,
+            &mut self.cursor_latest,
+            self.last_cursor_serial,
             &self.pipewire_error,
             self.last_encoded_serial,
             self.idle_heartbeat,
@@ -1732,13 +1741,16 @@ impl NativePipewireCapture {
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Waits for the next frame to encode: a new one, or the held one again once `heartbeat` passes
-/// without a new buffer.
+/// without a new buffer or the cursor has a sample newer than `last_cursor_serial`.
 ///
 /// A compositor that sends buffers only on damage is silent while the screen is unchanged.
-/// Encoding the held picture again keeps the stream alive. Only a stream that never produced a
-/// frame, reported an error, or lost its capture thread fails.
+/// Encoding the held picture again keeps the stream alive, and gives a cursor moving over an
+/// unchanged screen a frame to be published with. Only a stream that never produced a frame,
+/// reported an error, or lost its capture thread fails.
 async fn next_raw_frame(
     latest: &mut watch::Receiver<Option<RawFrame>>,
+    cursor: &mut watch::Receiver<Option<PipewireCursorSample>>,
+    last_cursor_serial: u64,
     pipewire_error: &Mutex<Option<String>>,
     last_encoded_serial: u64,
     heartbeat: Duration,
@@ -1753,8 +1765,14 @@ async fn next_raw_frame(
             bail!("PipeWire stream failed: {error}");
         }
         let waited = started.elapsed();
+        let cursor_moved = cursor
+            .borrow_and_update()
+            .as_ref()
+            .is_some_and(|sample| sample.serial != last_cursor_serial);
         let wake_after = match latest.borrow_and_update().as_ref() {
-            Some(frame) if frame.serial != last_encoded_serial || waited >= heartbeat => {
+            Some(frame)
+                if frame.serial != last_encoded_serial || waited >= heartbeat || cursor_moved =>
+            {
                 return Ok(frame.clone());
             }
             Some(_) => heartbeat,
@@ -1763,8 +1781,13 @@ async fn next_raw_frame(
             }
             None => FIRST_FRAME_TIMEOUT,
         };
-        if let Ok(Err(_)) = timeout(wake_after.saturating_sub(waited), latest.changed()).await {
-            bail!("PipeWire capture thread stopped");
+        tokio::select! {
+            changed = timeout(wake_after.saturating_sub(waited), latest.changed()) => {
+                if let Ok(Err(_)) = changed {
+                    bail!("PipeWire capture thread stopped");
+                }
+            }
+            Ok(()) = cursor.changed() => {}
         }
     }
 }
@@ -5707,13 +5730,57 @@ mod tests {
         }
     }
 
+    /// A cursor that never moves; its sender is leaked so the channel stays open.
+    fn still_cursor() -> watch::Receiver<Option<PipewireCursorSample>> {
+        let (sender, receiver) = watch::channel(None);
+        std::mem::forget(sender);
+        receiver
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cursor_moving_over_an_unchanged_screen_does_not_wait_for_the_heartbeat() {
+        let (_frames, mut latest) = watch::channel(Some(raw_frame(7)));
+        let (cursor_sender, mut cursor) = watch::channel(None);
+        let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let moved = PipewireCursorSample {
+                serial: 1,
+                x: 10.0,
+                y: 10.0,
+                visible: true,
+                source_width: 2,
+                source_height: 2,
+                bitmap: None,
+            };
+            cursor_sender.send(Some(moved)).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let heartbeat = Duration::from_secs(30);
+        let frame = next_raw_frame(&mut latest, &mut cursor, 0, &Mutex::new(None), 7, heartbeat)
+            .await
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(
+            frame.serial, 7,
+            "the held picture carries the cursor update"
+        );
+        assert_eq!(started.elapsed(), Duration::from_millis(40));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn unchanged_screen_is_encoded_again_after_the_heartbeat() {
         let (_sender, mut latest) = watch::channel(Some(raw_frame(7)));
         let started = tokio::time::Instant::now();
-        let frame = next_raw_frame(&mut latest, &Mutex::new(None), 7, Duration::from_secs(30))
-            .await
-            .expect("a silent stream that already produced a frame must not fail");
+        let frame = next_raw_frame(
+            &mut latest,
+            &mut still_cursor(),
+            0,
+            &Mutex::new(None),
+            7,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("a silent stream that already produced a frame must not fail");
         assert_eq!(frame.serial, 7);
         assert_eq!(started.elapsed(), Duration::from_secs(30));
     }
@@ -5727,9 +5794,16 @@ mod tests {
             sender.send(Some(raw_frame(8))).unwrap();
             std::future::pending::<()>().await;
         });
-        let frame = next_raw_frame(&mut latest, &Mutex::new(None), 7, Duration::from_secs(30))
-            .await
-            .unwrap();
+        let frame = next_raw_frame(
+            &mut latest,
+            &mut still_cursor(),
+            0,
+            &Mutex::new(None),
+            7,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
         assert_eq!(frame.serial, 8);
         assert_eq!(started.elapsed(), Duration::from_millis(40));
     }
@@ -5737,10 +5811,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stream_that_never_produces_a_frame_fails() {
         let (_sender, mut latest) = watch::channel(None);
-        let error = next_raw_frame(&mut latest, &Mutex::new(None), 0, Duration::from_secs(300))
-            .await
-            .err()
-            .expect("the wait must fail");
+        let error = next_raw_frame(
+            &mut latest,
+            &mut still_cursor(),
+            0,
+            &Mutex::new(None),
+            0,
+            Duration::from_secs(300),
+        )
+        .await
+        .err()
+        .expect("the wait must fail");
         assert!(
             error
                 .to_string()
@@ -5752,10 +5833,17 @@ mod tests {
     async fn stopped_capture_thread_fails_instead_of_repeating_the_held_frame() {
         let (sender, mut latest) = watch::channel(Some(raw_frame(7)));
         drop(sender);
-        let error = next_raw_frame(&mut latest, &Mutex::new(None), 7, Duration::from_secs(30))
-            .await
-            .err()
-            .expect("the wait must fail");
+        let error = next_raw_frame(
+            &mut latest,
+            &mut still_cursor(),
+            0,
+            &Mutex::new(None),
+            7,
+            Duration::from_secs(30),
+        )
+        .await
+        .err()
+        .expect("the wait must fail");
         assert!(error.to_string().contains("capture thread stopped"));
     }
 
@@ -6154,6 +6242,36 @@ mod tests {
             first.bitmap.as_ref().unwrap(),
             moved.bitmap.as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn cursor_image_is_sent_again_when_a_key_group_starts() {
+        let bitmap = Arc::new(CursorBitmap {
+            width: 1,
+            height: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: Arc::from([1, 2, 3, 4]),
+        });
+        let message = || CursorMessage {
+            x: 10.0,
+            y: 20.0,
+            visible: true,
+            source_width: 100,
+            source_height: 100,
+            bitmap: Some(Arc::clone(&bitmap)),
+        };
+        let mut state = CursorBitmapState::default();
+        let first = cursor_to_event(message(), 10, 100, 100, &mut state).unwrap();
+        let repeated = cursor_to_event(message(), 20, 100, 100, &mut state).unwrap();
+        state.resend_image();
+        let group_start = cursor_to_event(message(), 30, 100, 100, &mut state).unwrap();
+        assert!(first.bitmap.is_some() && repeated.bitmap.is_none());
+        assert!(
+            group_start.bitmap.is_some(),
+            "a viewer that joins at a key group must receive the cursor image with it"
+        );
+        assert_eq!(group_start.bitmap_id, first.bitmap_id);
     }
 
     #[test]

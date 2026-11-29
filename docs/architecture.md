@@ -16,8 +16,9 @@ and federation are outside the 1.0 contract. Browser viewing exists only through
 the viewer's local gateway, described below, and is experimental.
 
 The publisher uses the XDG Desktop Portal and PipeWire, samples changed video
-at a low rate, encodes H.264, and publishes cursor state independently at a
-higher cadence. The relay keeps history bounded by age and bytes. A native
+at a low rate, encodes H.264, and publishes cursor changes with the next
+encoded frame and the full cursor state with each key group's first frame. The
+relay keeps history bounded by age and bytes. A native
 viewer can seek through retained history and return to live playback.
 
 ## Trust model
@@ -171,7 +172,10 @@ and codecs fail closed. Canonical decoders reject truncation and trailing data.
 The publisher retains the portal/PipeWire capture, OpenH264 encoding, and cursor
 metadata machinery. It samples the screen on a fixed schedule at the requested
 rate. When the compositor sends no new buffer for the idle heartbeat, it encodes
-the held picture again rather than treating silence as a failed stream. Native
+the held picture again rather than treating silence as a failed stream; a
+cursor that moves over an unchanged screen does the same on the next frame tick.
+The first frame of every keyframe group is followed by the full cursor state,
+including the image while the cursor is visible. Native
 media publication uses H.264 Annex-B access units directly rather than wrapping
 frames in fMP4. Video and cursor share the publisher's media clock: 90 kHz ticks
 since the Unix epoch, strictly increasing within a run, so a viewer with a

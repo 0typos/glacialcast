@@ -295,6 +295,7 @@ pub(super) async fn run_native_client(
     let mut group_id = 0u64;
     let mut group: Option<GroupEncryptor> = None;
     let mut cursor_bitmap_state = super::CursorBitmapState::default();
+    let mut held_cursor = None;
 
     // Deadline pacing: a tick is due every frame period however long the frame's work took.
     let mut pace = interval(Duration::from_secs_f64(1.0 / args.fps));
@@ -439,7 +440,19 @@ pub(super) async fn run_native_client(
         )?;
         publish(&mut socket, media, sequence).await?;
         let mut content_bytes = u64::try_from(encoded.annex_b.len()).unwrap_or(u64::MAX);
-        if let Some(cursor) = capture.cursor(frame_index).await? {
+        let moved_cursor = capture.cursor(frame_index).await?;
+        if moved_cursor.is_some() {
+            held_cursor.clone_from(&moved_cursor);
+        }
+        // Each key group carries the whole cursor state, image included, so a viewer that joins
+        // at it sees the cursor without waiting for it to move.
+        let cursor = if starts_group {
+            cursor_bitmap_state.resend_image();
+            held_cursor.clone()
+        } else {
+            moved_cursor
+        };
+        if let Some(cursor) = cursor {
             let cursor_event =
                 super::cursor_to_event(cursor, timestamp, width, height, &mut cursor_bitmap_state)?;
             let cursor_sequence = sequence
