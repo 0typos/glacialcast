@@ -2,6 +2,8 @@
 
 #![deny(missing_docs)]
 
+mod gateway;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use eframe::egui;
@@ -24,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     io::IsTerminal,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -111,6 +114,10 @@ struct Args {
     /// Pair under automatic publisher policy and decode one frame from this stream.
     #[arg(long, value_name = "STREAM_UUID")]
     verify_stream: Option<Uuid>,
+    /// Serve paired live streams to a browser on this loopback address instead of opening a
+    /// window. The page at that address decodes with the browser's own H.264 decoder.
+    #[arg(long, value_name = "ADDR", conflicts_with_all = ["headless", "verify_stream"])]
+    serve: Option<SocketAddr>,
     /// Write a viewer request for an offline relay-access CA and exit.
     #[arg(long)]
     credential_request: Option<PathBuf>,
@@ -127,6 +134,8 @@ struct ConnectionProfile {
     noise: NoiseKeypair,
     credential: Option<NativeCredential>,
     explicit_pin: Option<[u8; 32]>,
+    /// Forward decrypted video undecoded as [`Event::Encoded`], for the browser gateway.
+    passthrough: bool,
 }
 
 #[derive(Clone)]
@@ -147,10 +156,23 @@ struct CursorUpdate {
     bitmap: Option<glacialcast_protocol::cursor::CursorBitmap>,
 }
 
+/// One decrypted epoch configuration or H.264 access unit, forwarded undecoded when the
+/// connection profile asks for passthrough.
+struct EncodedUnit {
+    stream_id: Uuid,
+    /// Whether `annex_b` is an epoch's SPS/PPS rather than a picture.
+    config: bool,
+    keyframe: bool,
+    /// Presentation time in 90 kHz ticks.
+    timestamp: u64,
+    annex_b: Vec<u8>,
+}
+
 enum Event {
     Status(String),
     Catalog(Vec<CatalogEntry>),
     Frame(Frame),
+    Encoded(EncodedUnit),
     Cursor(CursorUpdate),
     StreamStatus(Uuid, String),
     StreamError(Uuid, String),
@@ -224,6 +246,7 @@ impl ViewerApp {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Status(status) => self.status = status,
+                Event::Encoded(_) => {}
                 Event::Catalog(entries) => {
                     let visible_ids: std::collections::HashSet<_> = entries
                         .iter()
@@ -606,6 +629,7 @@ pub fn run() -> Result<()> {
         noise,
         credential,
         explicit_pin,
+        passthrough: args.serve.is_some(),
     };
     if let Some(stream_id) = args.forget_publisher {
         forget_verified_publisher(&profile, stream_id)?;
@@ -616,6 +640,9 @@ pub fn run() -> Result<()> {
         PrivateLockMode::TryExclusive,
     )
     .context("another gcview process already owns this viewer state directory")?;
+    if let Some(address) = args.serve {
+        return Runtime::new()?.block_on(gateway::serve(profile, address));
+    }
     if let Some(stream_id) = args.verify_stream {
         let runtime = Runtime::new()?;
         return runtime.block_on(headless_verify_stream(&profile, stream_id));
@@ -1265,7 +1292,9 @@ async fn subscribe(
     let mut attempt = 0u32;
     loop {
         let before = last_decrypted;
-        let resume = if last_decrypted == 0 {
+        // The browser gateway shows live video only: after an outage it rejoins live rather
+        // than forwarding the retained backlog unpaced.
+        let resume = if last_decrypted == 0 || profile.passthrough {
             start
         } else {
             SubscriptionStart::Sequence(last_decrypted.saturating_add(1))
@@ -1352,7 +1381,11 @@ async fn subscribe_once(
     ));
     let mut guard =
         LiveSequenceGuard::new(publisher_id, stream_id, first_sequence.saturating_sub(1));
-    let mut decoder = Decoder::new()?;
+    let mut decoder = if profile.passthrough {
+        None
+    } else {
+        Some(Decoder::new()?)
+    };
     let mut source_size = None;
     let mut pending = VecDeque::new();
     let mut pending_bytes = 0usize;
@@ -1421,7 +1454,7 @@ async fn subscribe_once(
 }
 
 fn drain_pending_objects(
-    decoder: &mut Decoder,
+    decoder: &mut Option<Decoder>,
     events: &mpsc::UnboundedSender<Event>,
     publisher: &IdentityPublic,
     keys: &Arc<Mutex<KeyCache>>,
@@ -1444,13 +1477,20 @@ fn drain_pending_objects(
         let object = pending.pop_front().expect("pending front exists");
         *pending_bytes = pending_bytes.saturating_sub(object.ciphertext.len());
         let sequence = object.header.sequence;
-        decode_object(decoder, events, publisher, object, key, source_size)?;
+        decode_object(
+            decoder.as_mut(),
+            events,
+            publisher,
+            object,
+            key,
+            source_size,
+        )?;
         last_decrypted = Some(sequence);
     }
 }
 
 fn decode_object(
-    decoder: &mut Decoder,
+    decoder: Option<&mut Decoder>,
     events: &mpsc::UnboundedSender<Event>,
     publisher: &IdentityPublic,
     object: NativeObject,
@@ -1499,6 +1539,16 @@ fn decode_object(
         NativeObjectKind::Cursor | NativeObjectKind::Epoch | NativeObjectKind::Media => {
             return Ok(());
         }
+    };
+    let Some(decoder) = decoder else {
+        let _ = events.send(Event::Encoded(EncodedUnit {
+            stream_id: object.header.stream_id,
+            config: object.header.kind == NativeObjectKind::Epoch,
+            keyframe: object.header.random_access,
+            timestamp: object.header.timestamp,
+            annex_b,
+        }));
+        return Ok(());
     };
     for unit in nal_units(&annex_b) {
         if let Some(yuv) = decoder.decode(unit)? {
@@ -1555,6 +1605,7 @@ mod tests {
             noise: glacialcast_protocol::generate_noise_keypair().unwrap(),
             credential: None,
             explicit_pin: None,
+            passthrough: false,
         }
     }
 
@@ -1622,6 +1673,89 @@ mod tests {
         assert_eq!(reconnect_delay(99), Duration::from_secs(8));
     }
 
+    /// Seals an epoch and a media object under one group and returns them with the content key.
+    fn sealed_video(publisher: &IdentitySecret) -> ([NativeObject; 2], [u8; 32], Vec<u8>) {
+        use glacialcast_protocol::native::{GroupEncryptor, NewNativeObject};
+
+        let stream_id = Uuid::from_u128(1);
+        let mut group = GroupEncryptor::generate(
+            &publisher.public().unwrap(),
+            stream_id,
+            Uuid::from_u128(2),
+            1,
+            0,
+        )
+        .unwrap();
+        let codec_config = vec![0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0, 0, 0, 1, 0x68, 0xce];
+        let mut seal = |sequence, kind, payload: &[u8]| {
+            group
+                .seal(
+                    publisher,
+                    NewNativeObject {
+                        sequence,
+                        timestamp: 90 * sequence,
+                        duration: 1,
+                        kind,
+                        random_access: true,
+                        codec: Some(CodecId::H264AnnexB),
+                    },
+                    payload,
+                )
+                .unwrap()
+        };
+        let epoch = H264EpochPayload {
+            width: 64,
+            height: 64,
+            codec_config: codec_config.clone(),
+        };
+        let objects = [
+            seal(1, NativeObjectKind::Epoch, &epoch.encode().unwrap()),
+            seal(2, NativeObjectKind::Media, &[0, 0, 0, 1, 0x65, 0x88]),
+        ];
+        (objects, group.content_key(), codec_config)
+    }
+
+    #[test]
+    fn passthrough_forwards_verified_video_undecoded() {
+        let publisher = IdentitySecret::generate();
+        let ([epoch, media], key, codec_config) = sealed_video(&publisher);
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let mut source_size = None;
+        for object in [epoch, media] {
+            let public = publisher.public().unwrap();
+            decode_object(None, &events, &public, object, key, &mut source_size).unwrap();
+        }
+        let Ok(Event::Encoded(config)) = receiver.try_recv() else {
+            panic!("an epoch must be forwarded as a configuration unit");
+        };
+        assert!(config.config);
+        assert_eq!(config.annex_b, codec_config);
+        let Ok(Event::Encoded(picture)) = receiver.try_recv() else {
+            panic!("a media object must be forwarded as a picture unit");
+        };
+        assert!(!picture.config && picture.keyframe);
+        assert_eq!(picture.annex_b, [0, 0, 0, 1, 0x65, 0x88]);
+        assert_eq!(picture.timestamp, 180);
+    }
+
+    #[test]
+    fn passthrough_forwards_nothing_from_a_tampered_object() {
+        let publisher = IdentitySecret::generate();
+        let ([_, mut media], key, _) = sealed_video(&publisher);
+        media.ciphertext[0] ^= 1;
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let public = publisher.public().unwrap();
+        let forwarded = decode_object(None, &events, &public, media, key, &mut Some((64, 64)));
+        assert!(
+            forwarded.is_err(),
+            "ciphertext that fails verification must be refused"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "no unit may reach the browser from an object that failed verification"
+        );
+    }
+
     #[test]
     fn native_cursor_object_decodes_into_a_render_update() {
         use glacialcast_protocol::{
@@ -1675,7 +1809,7 @@ mod tests {
             .unwrap();
         let (events, mut receiver) = mpsc::unbounded_channel();
         decode_object(
-            &mut Decoder::new().unwrap(),
+            Some(&mut Decoder::new().unwrap()),
             &events,
             &publisher_public,
             object,

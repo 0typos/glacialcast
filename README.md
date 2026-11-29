@@ -49,6 +49,14 @@ Approval is permanent for that viewer identity on the requested stream only.
 immediately; an active publisher rotates the group key and forces a new IDR
 before publishing more.
 
+To watch paired streams in a browser instead of the window, run the viewer as a
+local gateway and open the address it prints. It shows live video only,
+decrypts locally, and accepts loopback addresses only:
+
+```sh
+target/release/gcview relay.example:8899 --serve 127.0.0.1:8898
+```
+
 The viewer exposes **History**, a retained-range slider, **Go**, and **Live**.
 Newly approved viewers receive retained key envelopes newest-first, so older
 history can become playable after live playback starts. Catalog and pairing

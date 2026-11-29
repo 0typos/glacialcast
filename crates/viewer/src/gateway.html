@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GlacialCast</title>
+<style>
+  :root { color-scheme: dark; --bg: #0b0d10; --tile: #000; --text: #d7dde5; --dim: #7d8794;
+          --cyan: #2fd6e6; --magenta: #e64fc1; --yellow: #e6c82f; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text);
+               font: 12px/1.3 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  body { display: flex; flex-direction: column; }
+  #status { padding: 2px 8px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status.error { color: var(--magenta); }
+  #grid { flex: 1; min-height: 0; display: grid; gap: 2px; grid-auto-rows: 1fr;
+          grid-template-columns: repeat(var(--columns, 1), minmax(0, 1fr)); }
+  figure { margin: 0; position: relative; min-height: 0; background: var(--tile); overflow: hidden; }
+  canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+  figcaption { position: absolute; left: 0; top: 0; padding: 1px 6px; background: #000a;
+               display: flex; gap: 8px; max-width: 100%; white-space: nowrap; }
+  .name { color: var(--cyan); overflow: hidden; text-overflow: ellipsis; }
+  .stats { color: var(--yellow); }
+</style>
+<div id="status" role="status">connecting</div>
+<main id="grid"></main>
+<script type="module">
+// Reads the gateway's /live byte stream and decodes each stream with WebCodecs.
+// Record layout (little endian), written by `record` in gateway.rs:
+// stream id (16), kind (1: 0 config, 1 media, 2 name), keyframe (1), 90 kHz timestamp (8),
+// payload length (4), payload.
+const HEADER = 30;
+// Pictures queued in a decoder before the page drops to the next key picture: two key groups.
+const MAX_DECODE_QUEUE = 120;
+const status = document.getElementById('status');
+const grid = document.getElementById('grid');
+const streams = new Map();
+
+const say = (text, error = false) => { status.textContent = text; status.classList.toggle('error', error); };
+const hex = (bytes) => [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+
+function tile(id) {
+  let stream = streams.get(id);
+  if (stream) return stream;
+  const figure = document.createElement('figure');
+  const canvas = document.createElement('canvas');
+  const caption = document.createElement('figcaption');
+  const name = Object.assign(document.createElement('span'), { className: 'name', textContent: id.slice(0, 8) });
+  const stats = Object.assign(document.createElement('span'), { className: 'stats' });
+  caption.append(name, stats);
+  figure.append(canvas, caption);
+  grid.append(figure);
+  stream = { figure, canvas, context: canvas.getContext('2d'), name, stats, decoder: null, config: null,
+             needKey: true, frames: 0, bytes: 0 };
+  streams.set(id, stream);
+  const count = streams.size;
+  grid.style.setProperty('--columns', count <= 1 ? 1 : count <= 4 ? 2 : 3);
+  return stream;
+}
+
+// Streams arrive in no fixed order; a monitoring grid must not rearrange between visits.
+function orderTiles() {
+  const byName = (a, b) => a.name.textContent.localeCompare(b.name.textContent);
+  for (const stream of [...streams.values()].sort(byName)) grid.append(stream.figure);
+}
+
+function spsCodec(config) {
+  for (let i = 0; i + 6 < config.length; i++) {
+    if (config[i] === 0 && config[i + 1] === 0 && config[i + 2] === 1 && (config[i + 3] & 0x1f) === 7) {
+      return 'avc1.' + hex(config.subarray(i + 4, i + 7));
+    }
+  }
+  return null;
+}
+
+const sameBytes = (a, b) => a && a.length === b.length && a.every((byte, i) => byte === b[i]);
+
+function configure(stream, config) {
+  // The publisher repeats the configuration at every key group; only a change needs a new decoder.
+  if (stream.decoder?.state === 'configured' && sameBytes(stream.config, config)) return;
+  const codec = spsCodec(config);
+  if (!codec) return say('stream configuration has no SPS', true);
+  if (stream.decoder && stream.decoder.state !== 'closed') stream.decoder.close();
+  stream.decoder = new VideoDecoder({
+    output(frame) {
+      if (stream.canvas.width !== frame.displayWidth || stream.canvas.height !== frame.displayHeight) {
+        stream.canvas.width = frame.displayWidth;
+        stream.canvas.height = frame.displayHeight;
+      }
+      stream.context.drawImage(frame, 0, 0);
+      stream.frames++;
+      frame.close();
+    },
+    error(error) { stream.needKey = true; say('decoder: ' + error.message, true); },
+  });
+  // No `description`: the input is Annex-B, with SPS/PPS prepended to each key picture below.
+  stream.decoder.configure({ codec, optimizeForLatency: true });
+  stream.config = config;
+  stream.needKey = true;
+}
+
+function accept(id, kind, key, timestamp, payload) {
+  const stream = tile(id);
+  if (kind === 2) { stream.name.textContent = new TextDecoder().decode(payload); orderTiles(); return; }
+  if (kind === 0) { configure(stream, payload.slice()); return; }
+  if (!stream.decoder || stream.decoder.state !== 'configured') return;
+  if (stream.decoder.decodeQueueSize > MAX_DECODE_QUEUE) stream.needKey = true;
+  if (stream.needKey && !key) return;
+  stream.needKey = false;
+  let data = payload;
+  if (key) {
+    data = new Uint8Array(stream.config.length + payload.length);
+    data.set(stream.config);
+    data.set(payload, stream.config.length);
+  }
+  stream.bytes += payload.length;
+  stream.decoder.decode(new EncodedVideoChunk({
+    type: key ? 'key' : 'delta',
+    timestamp: Math.round(timestamp * 1e6 / 90000),
+    data,
+  }));
+}
+
+async function play() {
+  const response = await fetch('/live', { cache: 'no-store' });
+  if (!response.ok) throw new Error('gateway answered ' + response.status);
+  say('live');
+  for (const stream of streams.values()) stream.needKey = true;
+  const reader = response.body.getReader();
+  try { await read(reader); } finally { reader.cancel().catch(() => {}); }
+}
+
+async function read(reader) {
+  let pending = new Uint8Array(0);
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) throw new Error('gateway closed the stream');
+    const joined = new Uint8Array(pending.length + value.length);
+    joined.set(pending);
+    joined.set(value, pending.length);
+    const view = new DataView(joined.buffer);
+    let at = 0;
+    while (joined.length - at >= HEADER) {
+      const length = view.getUint32(at + 26, true);
+      if (joined.length - at < HEADER + length) break;
+      accept(hex(joined.subarray(at, at + 16)), joined[at + 16], joined[at + 17] === 1,
+             Number(view.getBigUint64(at + 18, true)), joined.subarray(at + HEADER, at + HEADER + length));
+      at += HEADER + length;
+    }
+    pending = joined.slice(at);
+  }
+}
+
+setInterval(() => {
+  for (const stream of streams.values()) {
+    const size = stream.canvas.width ? `${stream.canvas.width}x${stream.canvas.height} ` : '';
+    stream.stats.textContent = `${size}${stream.frames} fps ${Math.round(stream.bytes * 8 / 1000)} kbit/s`;
+    stream.frames = 0;
+    stream.bytes = 0;
+  }
+}, 1000);
+
+if (!window.isSecureContext || !('VideoDecoder' in window)) {
+  say('This browser cannot decode here: WebCodecs needs https or localhost, and a current browser.', true);
+} else {
+  for (;;) {
+    try { await play(); } catch (error) { say('reconnecting: ' + error.message, true); }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+</script>
+</html>

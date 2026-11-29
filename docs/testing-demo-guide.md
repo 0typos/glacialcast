@@ -41,6 +41,9 @@ gcview 127.0.0.1:8899
 ```
 
 Pair through the viewer and use `gcpub requests` followed by `gcpub approve`.
+For the browser gateway, close the window, run `gcview 127.0.0.1:8899 --serve
+127.0.0.1:8898` with the same state directory, and confirm the page plays each
+paired stream and that a request with another `Host` header receives 403.
 Verify the yes/no authentication string cannot be skipped. Exercise layouts
 1/2/4/6, Enter/Escape fullscreen, left/right stream switching, retained slider,
 and return-to-live.

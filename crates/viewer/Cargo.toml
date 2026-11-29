@@ -13,8 +13,10 @@ path = "src/lib.rs"
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 clap.workspace = true
 eframe.workspace = true
+futures-util.workspace = true
 glacialcast-protocol = { path = "../protocol", version = "1.0.0" }
 openh264 = { workspace = true, features = ["source"] }
 postcard.workspace = true

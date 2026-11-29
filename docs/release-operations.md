@@ -5,7 +5,8 @@ reproducible archive with `scripts/build-release.sh`. Build installable Debian
 and RPM packages with `scripts/build-packages.sh` and inspect them with
 `packaging/verify-packages.sh`. The archive contains
 `gcpub`, `gcrelay`, `gcview`, configuration examples, operator documentation,
-and an SPDX SBOM. It does not contain browser assets or an offline viewer.
+and an SPDX SBOM. The browser gateway's page is compiled into `gcview`; the
+archive contains no separate browser assets and no offline viewer.
 
 Deploy the relay first. Preserve its Noise identity and data directory, install
 the new `relay.toml`, and verify both listeners. Version 1 DASH history is moved

@@ -96,6 +96,11 @@ These are design limits rather than vulnerabilities:
 - **Publisher or viewer host compromise is terminal.** An attacker able to read
   the private `0600` state in either desktop session can access the same screen,
   keys, or decoded content as the application.
+- **The browser gateway trusts its machine.** `gcview --serve` forwards
+  decrypted video to any process that can connect to its loopback listener,
+  including other local users. It refuses non-loopback addresses and requests
+  for another `Host`, and it has no browser authentication. A reverse proxy
+  or port forward that exposes the listener removes that protection.
 - **Viewer identity is per device.** Copying private identity state copies the
   device's authority. Automated identity synchronization and encrypted backup
   are not part of 1.0.

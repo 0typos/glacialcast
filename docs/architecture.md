@@ -11,8 +11,9 @@ ships three native Linux programs:
 
 The first native release is video-only and view-only. It targets Wayland first,
 supports X11 viewing where the host stack permits it, and carries H.264 Annex-B
-access units. Audio, remote input, browser playback, portable/offline playback,
-relay clustering, and federation are outside the 1.0 contract.
+access units. Audio, remote input, portable/offline playback, relay clustering,
+and federation are outside the 1.0 contract. Browser viewing exists only through
+the viewer's local gateway, described below, and is experimental.
 
 The publisher uses the XDG Desktop Portal and PipeWire, samples changed video
 at a low rate, encodes H.264, and publishes cursor state independently at a
@@ -187,6 +188,17 @@ Catalog and pairing inboxes refresh periodically. A disconnected subscription
 reconnects with bounded backoff from its last decrypted sequence, while both
 ciphertext awaiting a key and the in-memory group-key cache have hard limits.
 
+`gcview --serve ADDR` runs the same session code without a window, as a browser
+gateway. The gateway is an ordinary viewer device: it holds the identity and
+content keys, verifies and decrypts every object, and forwards H.264 access
+units undecoded to a page it serves, which decodes them with WebCodecs. The
+relay sees neither the page nor plaintext. A browser that joins receives each
+stream's newest keyframe group and then live objects; one that falls a full
+queue behind is disconnected and rejoins at the newest group. The gateway does
+not authenticate browsers, so it binds loopback addresses only and refuses a
+request whose `Host` is not that listener. It serves live video for streams the
+viewer has already paired; cursor, history, and pairing remain in the window.
+
 After a signed publisher approval, the viewer durably pins that publisher
 identity to the exact stream. A catalog entry that later presents the same
 stream under another identity is hidden; relay TOFU and catalog metadata cannot
@@ -235,7 +247,8 @@ availability.
 
 GlacialCast does not require FFmpeg, GStreamer, MediaMTX, or a browser. The
 publisher depends on the Linux portal/PipeWire and an H.264 encoder. The viewer
-depends on egui/winit and a loadable OpenH264 decoder. Cryptography uses
+depends on egui/winit and a loadable OpenH264 decoder; its optional browser
+gateway instead needs a browser with WebCodecs H.264 decoding. Cryptography uses
 maintained implementations of Noise XX, Ed25519, RFC 9180 HPKE, HKDF/SHA-256,
 and an AEAD; GlacialCast defines composition, canonical messages, and domain
 separation but no new primitive.
