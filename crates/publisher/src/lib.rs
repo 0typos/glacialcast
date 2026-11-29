@@ -46,9 +46,8 @@ use std::{
 use tokio::{sync::watch, time::timeout};
 use tracing::{debug, info, warn};
 use zbus::{
-    Connection, Proxy,
+    Connection, OwnedFd as ZbusOwnedFd, OwnedObjectPath, OwnedVariant, Proxy, Variant,
     proxy::SignalStream,
-    zvariant::{OwnedFd as ZbusOwnedFd, OwnedObjectPath, OwnedValue, Value},
 };
 
 mod egl_readback;
@@ -2420,13 +2419,13 @@ type MutterMode = (
     f64,
     f64,
     Vec<f64>,
-    std::collections::HashMap<String, OwnedValue>,
+    std::collections::HashMap<String, OwnedVariant>,
 );
 /// A physical output with its modes and properties.
 type MutterMonitor = (
     MutterMonitorSpec,
     Vec<MutterMode>,
-    std::collections::HashMap<String, OwnedValue>,
+    std::collections::HashMap<String, OwnedVariant>,
 );
 /// A laid-out region of the desktop, which may drive several outputs.
 type MutterLogicalMonitor = (
@@ -2436,14 +2435,14 @@ type MutterLogicalMonitor = (
     u32,
     bool,
     Vec<MutterMonitorSpec>,
-    std::collections::HashMap<String, OwnedValue>,
+    std::collections::HashMap<String, OwnedVariant>,
 );
 /// The reply of `org.gnome.Mutter.DisplayConfig.GetCurrentState`.
 type MutterCurrentState = (
     u32,
     Vec<MutterMonitor>,
     Vec<MutterLogicalMonitor>,
-    std::collections::HashMap<String, OwnedValue>,
+    std::collections::HashMap<String, OwnedVariant>,
 );
 
 /// Picks the output to record when the operator named none.
@@ -2595,7 +2594,7 @@ async fn open_mutter_screencast(
     .await?;
     let version = root_proxy.get_property::<i32>("Version").await.unwrap_or(1);
     let cursor_mode = select_mutter_cursor_mode(version, cursor_preference)?;
-    let options = std::collections::HashMap::<&str, Value<'_>>::new();
+    let options = std::collections::HashMap::<&str, Variant<'_>>::new();
     let session_handle: OwnedObjectPath = root_proxy.call("CreateSession", &(options)).await?;
     let session_proxy = Proxy::new(
         &connection,
@@ -2604,10 +2603,10 @@ async fn open_mutter_screencast(
         "org.gnome.Mutter.ScreenCast.Session",
     )
     .await?;
-    let mut record_options = std::collections::HashMap::<&str, Value<'_>>::new();
-    record_options.insert("cursor-mode", Value::from(cursor_mode));
+    let mut record_options = std::collections::HashMap::<&str, Variant<'_>>::new();
+    record_options.insert("cursor-mode", Variant::from(cursor_mode));
     if version >= 4 {
-        record_options.insert("is-recording", Value::from(true));
+        record_options.insert("is-recording", Variant::from(true));
     }
     let stream_handle: OwnedObjectPath = session_proxy
         .call("RecordMonitor", &(connector, record_options))
@@ -2627,7 +2626,7 @@ async fn open_mutter_screencast(
         .context("Mutter ScreenCast stream closed before PipeWireStreamAdded")?;
     let (node_id,): (u32,) = message.body().deserialize()?;
     let props = stream_proxy
-        .get_property::<std::collections::HashMap<String, OwnedValue>>("Parameters")
+        .get_property::<std::collections::HashMap<String, OwnedVariant>>("Parameters")
         .await
         .unwrap_or_default();
     let prop_summary = portal_prop_summary(&props);
@@ -2727,9 +2726,9 @@ async fn open_screencast_portal_sources(
         let (_request_proxy, signals) =
             prepare_portal_response(&connection, &request_token).await?;
         info!("creating XDG ScreenCast portal session");
-        let mut options = std::collections::HashMap::<&str, Value<'_>>::new();
-        options.insert("handle_token", Value::from(request_token));
-        options.insert("session_handle_token", Value::from(session_token));
+        let mut options = std::collections::HashMap::<&str, Variant<'_>>::new();
+        options.insert("handle_token", Variant::from(request_token));
+        options.insert("session_handle_token", Variant::from(session_token));
         let _handle: OwnedObjectPath = proxy.call("CreateSession", &(options)).await?;
         let results = wait_portal_response(signals).await?;
         let value = results
@@ -2746,17 +2745,17 @@ async fn open_screencast_portal_sources(
         let (_request_proxy, signals) =
             prepare_portal_response(&connection, &request_token).await?;
         info!("selecting XDG ScreenCast sources; portal chooser appears during Start");
-        let mut options = std::collections::HashMap::<&str, Value<'_>>::new();
-        options.insert("handle_token", Value::from(request_token));
-        options.insert("types", Value::from(source_mask));
+        let mut options = std::collections::HashMap::<&str, Variant<'_>>::new();
+        options.insert("handle_token", Variant::from(request_token));
+        options.insert("types", Variant::from(source_mask));
         // Several outputs may be approved in one dialog; every returned stream
         // is published, so a selection of three screens yields three streams.
-        options.insert("multiple", Value::from(true));
-        options.insert("cursor_mode", Value::from(cursor_mode));
+        options.insert("multiple", Variant::from(true));
+        options.insert("cursor_mode", Variant::from(cursor_mode));
         match restore_token.and_then(|token| token.value()) {
             Some(token) => {
-                options.insert("persist_mode", Value::from(PORTAL_PERSIST_UNTIL_REVOKED));
-                options.insert("restore_token", Value::from(token.to_string()));
+                options.insert("persist_mode", Variant::from(PORTAL_PERSIST_UNTIL_REVOKED));
+                options.insert("restore_token", Variant::from(token.to_string()));
             }
             None => {
                 let persist = if restore_token.is_some() {
@@ -2764,7 +2763,7 @@ async fn open_screencast_portal_sources(
                 } else {
                     PORTAL_PERSIST_DO_NOT
                 };
-                options.insert("persist_mode", Value::from(persist));
+                options.insert("persist_mode", Variant::from(persist));
             }
         }
         let _handle: OwnedObjectPath = proxy
@@ -2782,8 +2781,8 @@ async fn open_screencast_portal_sources(
         } else {
             info!("starting XDG ScreenCast session; accept the desktop chooser to continue");
         }
-        let mut options = std::collections::HashMap::<&str, Value<'_>>::new();
-        options.insert("handle_token", Value::from(request_token));
+        let mut options = std::collections::HashMap::<&str, Variant<'_>>::new();
+        options.insert("handle_token", Variant::from(request_token));
         let _handle: OwnedObjectPath = proxy
             .call("Start", &(session_handle.clone(), "", options))
             .await?;
@@ -2808,7 +2807,7 @@ async fn open_screencast_portal_sources(
         .get("streams")
         .context("Start response did not include streams")?
         .try_clone()?;
-    let streams: Vec<(u32, std::collections::HashMap<String, OwnedValue>)> =
+    let streams: Vec<(u32, std::collections::HashMap<String, OwnedVariant>)> =
         streams_value.try_into()?;
     if streams.is_empty() {
         bail!("portal returned no PipeWire streams");
@@ -2819,7 +2818,7 @@ async fn open_screencast_portal_sources(
             "OpenPipeWireRemote",
             &(
                 session_handle.clone(),
-                std::collections::HashMap::<&str, Value<'_>>::new(),
+                std::collections::HashMap::<&str, Variant<'_>>::new(),
             ),
         )
         .await?;
@@ -2896,7 +2895,7 @@ fn select_mutter_cursor_mode(version: i32, preference: PortalCursorMode) -> Resu
     })
 }
 
-fn portal_prop_summary(props: &std::collections::HashMap<String, OwnedValue>) -> String {
+fn portal_prop_summary(props: &std::collections::HashMap<String, OwnedVariant>) -> String {
     let mut entries = props
         .iter()
         .map(|(key, value)| format!("{key}={value:?}"))
@@ -2923,12 +2922,12 @@ async fn prepare_portal_response(
 
 async fn wait_portal_response(
     mut signals: SignalStream<'static>,
-) -> Result<std::collections::HashMap<String, OwnedValue>> {
+) -> Result<std::collections::HashMap<String, OwnedVariant>> {
     let message = signals
         .next()
         .await
         .context("portal request closed without a Response signal")?;
-    let (response, results): (u32, std::collections::HashMap<String, OwnedValue>) =
+    let (response, results): (u32, std::collections::HashMap<String, OwnedVariant>) =
         message.body().deserialize()?;
     if response != 0 {
         bail!("portal request failed or was cancelled with response code {response}");
