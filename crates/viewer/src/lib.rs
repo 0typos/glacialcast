@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use eframe::egui;
 use glacialcast_protocol::{
-    NoiseKeypair, NoiseSocket, PROTOCOL_VERSION,
+    NoiseKeypair, NoiseSocket,
     credential::{CredentialRequest, CredentialRole, NativeCredential},
     cursor::{CursorContext, decode_cursor_batch},
     identity::{IdentityPublic, IdentitySecret, load_or_create_identity},
@@ -1366,12 +1366,13 @@ async fn connect(profile: &ConnectionProfile) -> Result<NoiseSocket<TcpStream>> 
     let mut socket = NoiseSocket::new(stream, transport);
     write_viewer(
         &mut socket,
-        &ViewerMessage::Hello(SessionHello {
-            protocol_version: PROTOCOL_VERSION,
-            role: CredentialRole::Viewer,
-            identity: profile.identity.public()?,
-            credential: profile.credential.clone(),
-        }),
+        &ViewerMessage::Hello(SessionHello::new(
+            &profile.identity,
+            CredentialRole::Viewer,
+            &profile.noise.public,
+            &remote,
+            profile.credential.clone(),
+        )?),
     )
     .await?;
     match read_viewer(&mut socket).await? {

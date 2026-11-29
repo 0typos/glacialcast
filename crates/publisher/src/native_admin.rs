@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use glacialcast_protocol::{
-    NoiseKeypair, NoiseSocket, PROTOCOL_VERSION,
+    NoiseKeypair, NoiseSocket,
     credential::{
         CertificateAuthorityPublic, CredentialRequest, CredentialRole, NativeCredential,
         RevocationList,
@@ -93,6 +93,8 @@ enum AdminCommand {
     },
     /// List approved and revoked viewer identities.
     Viewers,
+    /// Print this publisher's device key, for a relay allowlist or `gcview --trust`.
+    Identity,
     /// Create a publisher request for an offline relay-access CA.
     CredentialRequest {
         #[arg(long)]
@@ -207,6 +209,7 @@ pub(super) fn is_admin_command() -> bool {
                 | "deny"
                 | "revoke"
                 | "viewers"
+                | "identity"
                 | "credential-request"
         )
     })
@@ -349,7 +352,10 @@ async fn execute(profile: Profile, policy: ApprovalPolicy, command: AdminCommand
     let mut state = load_state_unlocked(&state_path)?;
     let offline_command = matches!(
         &command,
-        AdminCommand::Viewers | AdminCommand::Revoke { .. } | AdminCommand::Allow { .. }
+        AdminCommand::Viewers
+            | AdminCommand::Identity
+            | AdminCommand::Revoke { .. }
+            | AdminCommand::Allow { .. }
     );
     if !offline_command {
         flush_outbox(&profile, &mut state, &state_path).await?;
@@ -416,6 +422,14 @@ async fn execute(profile: Profile, policy: ApprovalPolicy, command: AdminCommand
                     println!("revoked  {} {}", grant.stream_id, hex(&grant.viewer_id));
                 }
             }
+        }
+        AdminCommand::Identity => {
+            publisher_key = Some(
+                profile
+                    .identity
+                    .public()?
+                    .to_device_key(CredentialRole::Publisher)?,
+            );
         }
         AdminCommand::CredentialRequest { .. } => unreachable!("handled before loading state"),
     }
@@ -851,12 +865,13 @@ async fn connect(profile: &Profile) -> Result<(NoiseSocket<TcpStream>, [u8; 32])
     let mut socket = NoiseSocket::new(stream, transport);
     write_publisher(
         &mut socket,
-        &PublisherMessage::Hello(SessionHello {
-            protocol_version: PROTOCOL_VERSION,
-            role: CredentialRole::Publisher,
-            identity: profile.identity.public()?,
-            credential: profile.credential.clone(),
-        }),
+        &PublisherMessage::Hello(SessionHello::new(
+            &profile.identity,
+            CredentialRole::Publisher,
+            &profile.noise.public,
+            &remote,
+            profile.credential.clone(),
+        )?),
     )
     .await?;
     match read_relay(&mut socket).await? {

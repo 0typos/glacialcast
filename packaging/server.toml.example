@@ -26,6 +26,11 @@ max_publisher_bytes = 1073741824
 [access]
 mode = "public"
 
+# To admit only your own devices, replace [access] above with:
+# [access]
+# mode = "allowlist"
+# devices_file = "/etc/glacialcast/allowed-devices"
+
 # For CA admission, replace [access] above with:
 # [access]
 # mode = "signed"

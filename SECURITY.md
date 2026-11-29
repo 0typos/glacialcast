@@ -47,6 +47,12 @@ The following properties are in scope:
 - **A relay cannot forge a publisher.** Viewers pin the publisher identity,
   from a pairing decision or from a device key the operator trusted, and verify
   signed descriptors, objects, pairing decisions, and key envelopes.
+- **A client cannot name an identity it does not hold.** The session hello is
+  signed by the named identity over the role and both Noise static keys.
+- **Allowlist admission fails closed.** Only listed device keys are admitted,
+  each on its own endpoint. An unreadable or malformed list keeps the previous
+  one. A removed device's subscriptions end within a second and nothing further
+  it sends is acted on.
 - **Relay admission fails closed in signed mode.** Native credentials bind the
   authenticated Noise client key, role, validity period, application keys, and
   issuer. Missing, expired, revoked, wrongly signed, or wrong-role credentials

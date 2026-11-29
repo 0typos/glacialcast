@@ -181,13 +181,26 @@ impl NativeRelayService {
         .context("publisher Noise XX handshake timed out")?
         .context("performing publisher Noise XX handshake")?;
         let mut socket = NoiseSocket::new(stream, transport);
-        let hello_message = tokio::time::timeout(
+        let hello_message = match tokio::time::timeout(
             self.inner.limits.handshake_timeout,
             socket.read::<PublisherMessage>(),
         )
         .await
         .context("publisher hello timed out")?
-        .context("reading publisher hello")?;
+        {
+            Ok(hello_message) => hello_message,
+            Err(error) => {
+                // A peer on another protocol version sends a hello this one cannot decode.
+                // The error message's own encoding has not changed, so it can read why.
+                send_publisher_error(
+                    &mut socket,
+                    RelayErrorCode::ProtocolViolation,
+                    UNREADABLE_HELLO,
+                )
+                .await?;
+                return Err(error).context("reading publisher hello");
+            }
+        };
         hello_message
             .validate_wire()
             .context("validating publisher hello")?;
@@ -204,6 +217,7 @@ impl NativeRelayService {
             &hello,
             CredentialRole::Publisher,
             &remote_noise_key,
+            &self.inner.noise_identity.public,
             glacialcast_protocol::now_ms(),
         ) {
             Ok(admission) => admission,
@@ -211,7 +225,7 @@ impl NativeRelayService {
                 send_publisher_error(
                     &mut socket,
                     RelayErrorCode::Unauthorized,
-                    "publisher credential rejected",
+                    "publisher was not admitted by the relay's access policy",
                 )
                 .await?;
                 return Err(error).context("admitting publisher");
@@ -269,7 +283,7 @@ impl NativeRelayService {
                 send_publisher_error(
                     socket,
                     active_credential_error_code(admission),
-                    "publisher credential is no longer valid",
+                    "publisher access is no longer valid",
                 )
                 .await?;
                 return Err(error.into());
@@ -294,6 +308,21 @@ impl NativeRelayService {
                 Err(SessionReadError::Idle) => anyhow::bail!("publisher session idle timeout"),
                 Err(SessionReadError::Protocol(error)) => return Err(error),
             };
+            // The read can wait a long time; a device removed or revoked meanwhile must not
+            // have the message it then sends acted on.
+            if let Err(error) = self
+                .inner
+                .access
+                .ensure_active(admission, glacialcast_protocol::now_ms())
+            {
+                send_publisher_error(
+                    socket,
+                    active_credential_error_code(admission),
+                    "publisher access is no longer valid",
+                )
+                .await?;
+                return Err(error.into());
+            }
             message
                 .validate_wire()
                 .context("validating publisher message")?;
@@ -453,7 +482,7 @@ impl NativeRelayService {
     /// # Errors
     ///
     /// Returns an error for Noise, admission, protocol, storage, or I/O failure.
-    /// Signed-mode peers receive no catalog data before successful admission.
+    /// In allowlist and signed modes a peer receives no catalog data before admission.
     pub async fn handle_viewer<S>(&self, stream: S) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -480,13 +509,26 @@ impl NativeRelayService {
         .context("viewer Noise XX handshake timed out")?
         .context("performing viewer Noise XX handshake")?;
         let mut socket = NoiseSocket::new(stream, transport);
-        let hello_message = tokio::time::timeout(
+        let hello_message = match tokio::time::timeout(
             self.inner.limits.handshake_timeout,
             socket.read::<ViewerMessage>(),
         )
         .await
         .context("viewer hello timed out")?
-        .context("reading viewer hello")?;
+        {
+            Ok(hello_message) => hello_message,
+            Err(error) => {
+                // A peer on another protocol version sends a hello this one cannot decode.
+                // The error message's own encoding has not changed, so it can read why.
+                send_viewer_error(
+                    &mut socket,
+                    RelayErrorCode::ProtocolViolation,
+                    UNREADABLE_HELLO,
+                )
+                .await?;
+                return Err(error).context("reading viewer hello");
+            }
+        };
         hello_message
             .validate_wire()
             .context("validating viewer hello")?;
@@ -503,6 +545,7 @@ impl NativeRelayService {
             &hello,
             CredentialRole::Viewer,
             &remote_noise_key,
+            &self.inner.noise_identity.public,
             glacialcast_protocol::now_ms(),
         ) {
             Ok(admission) => admission,
@@ -510,7 +553,7 @@ impl NativeRelayService {
                 send_viewer_error(
                     &mut socket,
                     RelayErrorCode::Unauthorized,
-                    "viewer credential rejected",
+                    "viewer was not admitted by the relay's access policy",
                 )
                 .await?;
                 return Err(error).context("admitting viewer");
@@ -544,7 +587,7 @@ impl NativeRelayService {
                 send_viewer_error(
                     socket,
                     active_credential_error_code(admission),
-                    "viewer credential is no longer valid",
+                    "viewer access is no longer valid",
                 )
                 .await?;
                 return Err(error.into());
@@ -569,6 +612,21 @@ impl NativeRelayService {
                 Err(SessionReadError::Idle) => anyhow::bail!("viewer session idle timeout"),
                 Err(SessionReadError::Protocol(error)) => return Err(error),
             };
+            // The read can wait a long time; a device removed or revoked meanwhile must not
+            // have the message it then sends acted on.
+            if let Err(error) = self
+                .inner
+                .access
+                .ensure_active(admission, glacialcast_protocol::now_ms())
+            {
+                send_viewer_error(
+                    socket,
+                    active_credential_error_code(admission),
+                    "viewer access is no longer valid",
+                )
+                .await?;
+                return Err(error.into());
+            }
             message
                 .validate_wire()
                 .context("validating viewer message")?;
@@ -800,7 +858,7 @@ impl NativeRelayService {
                 send_viewer_error(
                     socket,
                     active_credential_error_code(admission),
-                    "viewer credential is no longer valid",
+                    "viewer access is no longer valid",
                 )
                 .await?;
                 return Err(error.into());
@@ -1074,6 +1132,9 @@ fn welcome(admission: NativeAdmission) -> RelayWelcome {
     }
 }
 
+/// Sent to a peer whose first message does not decode as this protocol version's hello.
+const UNREADABLE_HELLO: &str = "this relay requires GlacialCast protocol version 10";
+
 fn active_credential_error_code(admission: NativeAdmission) -> RelayErrorCode {
     if admission
         .expires_at_ms
@@ -1271,7 +1332,7 @@ mod tests {
 
     async fn viewer_socket(
         service: NativeRelayService,
-        identity: IdentityPublic,
+        identity: &IdentitySecret,
         noise: NoiseKeypair,
     ) -> NoiseSocket<tokio::io::DuplexStream> {
         let (mut client, server) = tokio::io::duplex(1024 * 1024);
@@ -1292,12 +1353,16 @@ mod tests {
         .unwrap();
         let mut socket = NoiseSocket::new(client, transport);
         socket
-            .write(&ViewerMessage::Hello(SessionHello {
-                protocol_version: glacialcast_protocol::PROTOCOL_VERSION,
-                role: CredentialRole::Viewer,
-                identity,
-                credential: None,
-            }))
+            .write(&ViewerMessage::Hello(
+                SessionHello::new(
+                    identity,
+                    CredentialRole::Viewer,
+                    &noise.public,
+                    &expected,
+                    None,
+                )
+                .unwrap(),
+            ))
             .await
             .unwrap();
         assert!(matches!(
@@ -1312,7 +1377,7 @@ mod tests {
 
     async fn publisher_socket(
         service: NativeRelayService,
-        identity: IdentityPublic,
+        identity: &IdentitySecret,
         noise: NoiseKeypair,
     ) -> NoiseSocket<tokio::io::DuplexStream> {
         let (mut client, server) = tokio::io::duplex(1024 * 1024);
@@ -1333,12 +1398,16 @@ mod tests {
         .unwrap();
         let mut socket = NoiseSocket::new(client, transport);
         socket
-            .write(&PublisherMessage::Hello(SessionHello {
-                protocol_version: glacialcast_protocol::PROTOCOL_VERSION,
-                role: CredentialRole::Publisher,
-                identity,
-                credential: None,
-            }))
+            .write(&PublisherMessage::Hello(
+                SessionHello::new(
+                    identity,
+                    CredentialRole::Publisher,
+                    &noise.public,
+                    &expected,
+                    None,
+                )
+                .unwrap(),
+            ))
             .await
             .unwrap();
         assert!(matches!(
@@ -1383,12 +1452,16 @@ mod tests {
             .unwrap();
         let mut publisher_socket = NoiseSocket::new(publisher_client, transport);
         publisher_socket
-            .write(&PublisherMessage::Hello(SessionHello {
-                protocol_version: glacialcast_protocol::PROTOCOL_VERSION,
-                role: CredentialRole::Publisher,
-                identity: publisher.public().unwrap(),
-                credential: None,
-            }))
+            .write(&PublisherMessage::Hello(
+                SessionHello::new(
+                    &publisher,
+                    CredentialRole::Publisher,
+                    &publisher_noise.public,
+                    &expected,
+                    None,
+                )
+                .unwrap(),
+            ))
             .await
             .unwrap();
         assert!(matches!(
@@ -1471,8 +1544,7 @@ mod tests {
 
         let viewer = IdentitySecret::generate();
         let viewer_noise = generate_noise_keypair().unwrap();
-        let mut viewer_socket =
-            viewer_socket(service.clone(), viewer.public().unwrap(), viewer_noise).await;
+        let mut viewer_socket = viewer_socket(service.clone(), &viewer, viewer_noise).await;
         viewer_socket.write(&ViewerMessage::Catalog).await.unwrap();
         let RelayViewerMessage::Catalog(catalog) =
             viewer_socket.read::<RelayViewerMessage>().await.unwrap()
@@ -1518,6 +1590,159 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Completes the Noise handshake as a viewer and returns the socket before any hello.
+    async fn handshaken_viewer(
+        service: &NativeRelayService,
+        noise: &NoiseKeypair,
+    ) -> NoiseSocket<tokio::io::DuplexStream> {
+        let (mut client, server) = tokio::io::duplex(1024 * 1024);
+        let server_service = service.clone();
+        tokio::spawn(async move {
+            let _ = server_service.handle_viewer(server).await;
+        });
+        let (transport, _) = initiator_handshake_xx(&mut client, &noise.private, |_| Ok(()))
+            .await
+            .unwrap();
+        NoiseSocket::new(client, transport)
+    }
+
+    fn allowlist_service(
+        root: &std::path::Path,
+        keys: &[String],
+    ) -> (NativeRelayService, NativeAccessPolicy) {
+        let policy = NativeAccessPolicy::Allowlist {
+            devices: Arc::new(std::sync::RwLock::new(
+                crate::native_access::AllowedDevices::parse(&keys.join("\n")).unwrap(),
+            )),
+        };
+        let store = NativeStore::open(root.to_path_buf(), None, None).unwrap();
+        let service =
+            NativeRelayService::new(store, policy.clone(), generate_noise_keypair().unwrap())
+                .unwrap();
+        (service, policy)
+    }
+
+    async fn expect_refusal(socket: &mut NoiseSocket<tokio::io::DuplexStream>) -> RelayError {
+        match socket.read::<RelayViewerMessage>().await.unwrap() {
+            RelayViewerMessage::Error(error) => error,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_naming_another_devices_identity_is_refused_over_a_connection() {
+        let root = root();
+        let (holder, victim) = (IdentitySecret::generate(), IdentitySecret::generate());
+        let key = victim
+            .public()
+            .unwrap()
+            .to_device_key(CredentialRole::Viewer)
+            .unwrap();
+        let (service, _policy) = allowlist_service(&root, &[key]);
+        let noise = generate_noise_keypair().unwrap();
+        let mut socket = handshaken_viewer(&service, &noise).await;
+        let relay_key = service.noise_public_key();
+        let mut hello = SessionHello::new(
+            &holder,
+            CredentialRole::Viewer,
+            &noise.public,
+            &relay_key,
+            None,
+        )
+        .unwrap();
+        hello.identity = victim.public().unwrap();
+        socket.write(&ViewerMessage::Hello(hello)).await.unwrap();
+        assert_eq!(
+            expect_refusal(&mut socket).await.code,
+            RelayErrorCode::Unauthorized
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn device_removed_from_the_allowlist_cannot_use_its_open_session() {
+        let root = root();
+        let viewer = IdentitySecret::generate();
+        let key = viewer
+            .public()
+            .unwrap()
+            .to_device_key(CredentialRole::Viewer)
+            .unwrap();
+        let (service, policy) = allowlist_service(&root, &[key]);
+        let noise = generate_noise_keypair().unwrap();
+        let mut socket = handshaken_viewer(&service, &noise).await;
+        let relay_key = service.noise_public_key();
+        let hello = SessionHello::new(
+            &viewer,
+            CredentialRole::Viewer,
+            &noise.public,
+            &relay_key,
+            None,
+        )
+        .unwrap();
+        socket.write(&ViewerMessage::Hello(hello)).await.unwrap();
+        assert!(matches!(
+            socket.read::<RelayViewerMessage>().await.unwrap(),
+            RelayViewerMessage::Welcome(_)
+        ));
+        // The session is idle in its read when the operator removes the device.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        policy
+            .replace_allowed_devices(crate::native_access::AllowedDevices::default())
+            .unwrap();
+        socket.write(&ViewerMessage::Catalog).await.unwrap();
+        assert_eq!(
+            expect_refusal(&mut socket).await.code,
+            RelayErrorCode::Unauthorized,
+            "a removed device must not be shown the catalog on a session it already had"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_on_an_older_protocol_is_told_which_version_the_relay_requires() {
+        // Protocol 9's hello had no possession proof, so it no longer decodes.
+        #[derive(serde::Serialize)]
+        struct HelloV9 {
+            protocol_version: u16,
+            role: CredentialRole,
+            identity: IdentityPublic,
+            credential: Option<()>,
+        }
+        #[derive(serde::Serialize)]
+        enum ViewerMessageV9 {
+            Hello(HelloV9),
+        }
+        let root = root();
+        let store = NativeStore::open(root.clone(), None, None).unwrap();
+        let service = NativeRelayService::new(
+            store,
+            NativeAccessPolicy::Public,
+            generate_noise_keypair().unwrap(),
+        )
+        .unwrap();
+        let noise = generate_noise_keypair().unwrap();
+        let mut socket = handshaken_viewer(&service, &noise).await;
+        socket
+            .write(&ViewerMessageV9::Hello(HelloV9 {
+                protocol_version: 9,
+                role: CredentialRole::Viewer,
+                identity: IdentitySecret::generate().public().unwrap(),
+                credential: None,
+            }))
+            .await
+            .unwrap();
+        let refusal = expect_refusal(&mut socket).await;
+        assert!(
+            refusal
+                .detail
+                .contains(&glacialcast_protocol::PROTOCOL_VERSION.to_string()),
+            "the refusal must name the required version, got {:?}",
+            refusal.detail
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn signed_relay_rejects_before_exposing_catalog() {
         let root = root();
@@ -1553,12 +1778,16 @@ mod tests {
         .unwrap();
         let mut socket = NoiseSocket::new(client, transport);
         socket
-            .write(&ViewerMessage::Hello(SessionHello {
-                protocol_version: glacialcast_protocol::PROTOCOL_VERSION,
-                role: CredentialRole::Viewer,
-                identity: viewer.public().unwrap(),
-                credential: None,
-            }))
+            .write(&ViewerMessage::Hello(
+                SessionHello::new(
+                    &viewer,
+                    CredentialRole::Viewer,
+                    &viewer_noise.public,
+                    &expected,
+                    None,
+                )
+                .unwrap(),
+            ))
             .await
             .unwrap();
         assert!(matches!(
@@ -1611,12 +1840,8 @@ mod tests {
         .unwrap();
         let request_id = request.id().unwrap();
 
-        let mut viewer_connection = viewer_socket(
-            service.clone(),
-            viewer.public().unwrap(),
-            generate_noise_keypair().unwrap(),
-        )
-        .await;
+        let mut viewer_connection =
+            viewer_socket(service.clone(), &viewer, generate_noise_keypair().unwrap()).await;
         let unknown_stream_request = PairRequest::new(
             &viewer,
             publisher.public().unwrap(),
@@ -1657,7 +1882,7 @@ mod tests {
 
         let mut publisher_connection = publisher_socket(
             service.clone(),
-            publisher.public().unwrap(),
+            &publisher,
             generate_noise_keypair().unwrap(),
         )
         .await;
@@ -1704,12 +1929,8 @@ mod tests {
         );
         drop(publisher_connection);
 
-        let mut viewer_connection = viewer_socket(
-            service.clone(),
-            viewer.public().unwrap(),
-            generate_noise_keypair().unwrap(),
-        )
-        .await;
+        let mut viewer_connection =
+            viewer_socket(service.clone(), &viewer, generate_noise_keypair().unwrap()).await;
         viewer_connection
             .write(&ViewerMessage::FetchInbox)
             .await
@@ -1743,7 +1964,7 @@ mod tests {
 
         let mut publisher_connection = publisher_socket(
             service.clone(),
-            publisher.public().unwrap(),
+            &publisher,
             generate_noise_keypair().unwrap(),
         )
         .await;
@@ -2104,12 +2325,8 @@ mod tests {
                 .unwrap(),
             second_media_plaintext
         );
-        let mut live_joiner = viewer_socket(
-            service.clone(),
-            viewer.public().unwrap(),
-            generate_noise_keypair().unwrap(),
-        )
-        .await;
+        let mut live_joiner =
+            viewer_socket(service.clone(), &viewer, generate_noise_keypair().unwrap()).await;
         live_joiner
             .write(&ViewerMessage::Subscribe {
                 publisher_id: publisher.public().unwrap().id().unwrap(),

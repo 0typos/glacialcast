@@ -56,8 +56,17 @@ publisher                    untrusted relay                     viewer
 
 Relay admission is separate from publisher-controlled viewing approval.
 
-A relay operates in one of two modes:
+Every client proves it holds the identity it names: its first message carries
+that identity's signature over the role and both Noise static keys of the
+session. A peer cannot name another device to read its queued requests, hold
+its streams, or pass an allowlist.
 
+A relay operates in one of three modes:
+
+- `allowlist`: admit only the device keys listed in an operator-maintained
+  file, each on the endpoint its role names. The relay reloads the file within
+  a second of a change; a removed device's subscriptions end within a second and
+  nothing further it sends is acted on.
 - `signed`: after Noise, require a valid native credential bound to the Noise
   client key and carrying the correct `publisher` or `viewer` role. Until then,
   the catalog is hidden and data operations are denied.
@@ -159,7 +168,7 @@ but cannot retract content or keys already delivered to the viewer.
 
 ## Native stream protocol
 
-Protocol version 9 uses bounded Postcard control messages over segmented Noise
+Protocol version 10 uses bounded Postcard control messages over segmented Noise
 records. Stream-object format version 2 replaces MPEG-DASH and fMP4 packaging.
 The outer media profile has an explicit codec identifier so a later codec does
 not require redesigning routing, history, or subscriptions; H.264 Annex-B is

@@ -1016,9 +1016,9 @@ mod tests {
     }
 
     #[test]
-    fn native_v9_golden_vector_is_stable_and_decodable() {
+    fn native_v10_golden_vector_is_stable_and_decodable() {
         let vector: serde_json::Value =
-            serde_json::from_str(include_str!("../../../test-vectors/protocol-v9.json")).unwrap();
+            serde_json::from_str(include_str!("../../../test-vectors/protocol-v10.json")).unwrap();
         let publisher = IdentitySecret::from_private_bytes([1; 32], [2; 32]).unwrap();
         let public = publisher.public().unwrap();
         let descriptor = StreamDescriptor::new(

@@ -6,7 +6,28 @@ headers, browser cookies, and Caddy are not part of the native protocol. Noise
 XX encrypts and mutually authenticates each connection; stream ciphertext has
 an independent publisher-to-viewer security boundary.
 
-For an Internet relay, use signed admission:
+For an Internet relay, admit only your own devices. List their device keys, one
+per line, in a file the relay can read:
+
+```sh
+ssh desk gcpub identity   >> /etc/glacialcast/allowed-devices
+gcview --identity         >> /etc/glacialcast/allowed-devices
+```
+
+```toml
+[access]
+mode = "allowlist"
+devices_file = "/etc/glacialcast/allowed-devices"
+```
+
+The relay rereads the file within a second of a change. A device removed from
+it has its subscriptions ended within a second and nothing further it sends is
+acted on. A file with a malformed line is rejected whole and the previous list
+stays in force, but an empty file is a valid list that admits nobody: replace
+the file atomically (write a new file, then rename it) rather than truncating
+it in place. A certificate authority is the alternative
+when devices are enrolled by someone other than the relay operator; that mode
+is `signed`:
 
 ```toml
 [listeners]

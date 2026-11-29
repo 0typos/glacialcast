@@ -1,7 +1,7 @@
 //! Installed native relay runtime and configuration.
 
 use crate::{
-    native_access::NativeAccessPolicy,
+    native_access::{AllowedDevices, NativeAccessPolicy},
     native_service::{NativeRelayService, NativeServiceLimits},
     native_store::{NativeStore, NativeStoreLimits},
 };
@@ -146,6 +146,11 @@ enum AccessConfig {
     /// Any Noise-authenticated connection may use the appropriate endpoint.
     #[default]
     Public,
+    /// Only the device keys listed in a file may connect.
+    Allowlist {
+        /// One `gcp1:` or `gcv1:` device key per line; reloaded when it changes.
+        devices_file: PathBuf,
+    },
     /// Connections must carry a role- and Noise-key-bound native credential.
     Signed {
         authority_file: PathBuf,
@@ -236,6 +241,7 @@ async fn serve(args: Args) -> Result<()> {
         AccessConfig::Signed {
             revocations_file, ..
         } => revocations_file.clone(),
+        AccessConfig::Allowlist { devices_file } => Some(devices_file.clone()),
         AccessConfig::Public => None,
     };
     let access = load_access(config.access)?;
@@ -348,20 +354,19 @@ async fn run_access_reload(
                         if last_bytes.as_ref() == Some(&bytes) {
                             return Ok(None);
                         }
-                        let list = RevocationList::decode(&bytes)?;
-                        access.replace_revocations(Some(list), glacialcast_protocol::now_ms())?;
+                        access.reload(&bytes, glacialcast_protocol::now_ms())?;
                         Ok(Some(bytes))
                     }) {
                     Ok(Some(bytes)) => {
                         last_bytes = Some(bytes);
                         last_error = None;
-                        info!(path = %path.display(), "reloaded relay credential revocations");
+                        info!(path = %path.display(), "reloaded relay access list");
                     }
                     Ok(None) => {}
                     Err(error) => {
                         let detail = format!("{error:#}");
                         if last_error.as_deref() != Some(detail.as_str()) {
-                            warn!(path = %path.display(), %error, "preserving last valid relay credential revocations");
+                            warn!(path = %path.display(), %error, "preserving last valid relay access list");
                             last_error = Some(detail);
                         }
                     }
@@ -407,6 +412,14 @@ fn load_config(source: &ConfigSource) -> Result<NativeConfig> {
 fn load_access(config: AccessConfig) -> Result<NativeAccessPolicy> {
     match config {
         AccessConfig::Public => Ok(NativeAccessPolicy::Public),
+        AccessConfig::Allowlist { devices_file } => {
+            let listed = read_bounded(&devices_file, MAX_PUBLIC_MATERIAL_BYTES, false)?;
+            let devices = AllowedDevices::parse(&String::from_utf8_lossy(&listed))
+                .with_context(|| format!("reading {}", devices_file.display()))?;
+            Ok(NativeAccessPolicy::Allowlist {
+                devices: std::sync::Arc::new(std::sync::RwLock::new(devices)),
+            })
+        }
         AccessConfig::Signed {
             authority_file,
             revocations_file,
@@ -462,6 +475,25 @@ mod tests {
         assert!(matches!(config.access, AccessConfig::Public));
         assert_eq!(config.retention.bytes_per_stream, Some(100 * 1024 * 1024));
         assert_eq!(config.retention.seconds_per_stream, Some(86_400));
+    }
+
+    #[test]
+    fn allowlist_mode_requires_its_devices_file() {
+        let config: NativeConfig =
+            toml::from_str("[access]\nmode = \"allowlist\"\ndevices_file = \"/etc/gc/devices\"")
+                .unwrap();
+        assert!(matches!(
+            config.access,
+            AccessConfig::Allowlist { devices_file } if devices_file == Path::new("/etc/gc/devices")
+        ));
+        assert!(toml::from_str::<NativeConfig>("[access]\nmode = \"allowlist\"").is_err());
+        assert!(
+            load_access(AccessConfig::Allowlist {
+                devices_file: "/nonexistent/glacialcast-devices".into()
+            })
+            .is_err(),
+            "a relay must not start in allowlist mode without a readable list"
+        );
     }
 
     #[test]

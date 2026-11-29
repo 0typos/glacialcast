@@ -3,7 +3,7 @@
 use super::{Args, Capture, EncoderActor, EncoderConfig, StreamIdentity, native_admin};
 use anyhow::{Context, Result};
 use glacialcast_protocol::{
-    NoiseSocket, PROTOCOL_VERSION,
+    NoiseSocket,
     credential::{CredentialRole, NativeCredential},
     cursor::{CursorBatch, CursorContext, encode_cursor_batch},
     envelope::KeyEnvelope,
@@ -197,12 +197,13 @@ pub(super) async fn run_native_client(
     let mut socket = NoiseSocket::new(stream, transport);
     write_publisher(
         &mut socket,
-        &PublisherMessage::Hello(SessionHello {
-            protocol_version: PROTOCOL_VERSION,
-            role: CredentialRole::Publisher,
-            identity: publisher.public()?,
+        &PublisherMessage::Hello(SessionHello::new(
+            &publisher,
+            CredentialRole::Publisher,
+            &noise.public,
+            &remote,
             credential,
-        }),
+        )?),
     )
     .await?;
     match read_relay(&mut socket).await? {

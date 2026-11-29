@@ -84,8 +84,11 @@ trusting it with `gcview --distrust PUBLISHER_KEY` instead.
 
 The relay reads `relay.toml`; see `packaging/server.toml.example`. Defaults are
 ports 8900/8899 and 100 MiB or 24 hours retained per stream. `[access]` may be
-`public` or `signed`. Signed mode accepts only CA credentials bound to the
-device identity, Noise key, role, validity, and current revocation list. The
+`public`, `allowlist`, or `signed`. Allowlist mode admits only the device keys
+in `devices_file`, one per line as printed by `gcpub identity` and
+`gcview --identity`; the relay rereads the file when it changes. Signed mode
+accepts only CA credentials bound to the device identity, Noise key, role,
+validity, and current revocation list. The
 `[limits]` section bounds connections, handshakes, idle sessions, live queues,
 streams, group objects and bytes, envelopes, and global/per-publisher storage.
 In signed mode the relay reloads a valid replacement CRL within one second.

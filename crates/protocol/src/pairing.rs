@@ -916,9 +916,9 @@ mod tests {
     }
 
     #[test]
-    fn pairing_v9_golden_vector_is_stable_and_decodable() {
+    fn pairing_v10_golden_vector_is_stable_and_decodable() {
         let vector: serde_json::Value =
-            serde_json::from_str(include_str!("../../../test-vectors/protocol-v9.json")).unwrap();
+            serde_json::from_str(include_str!("../../../test-vectors/protocol-v10.json")).unwrap();
         let publisher = IdentitySecret::from_private_bytes([1; 32], [2; 32]).unwrap();
         let viewer = IdentitySecret::from_private_bytes([6; 32], [7; 32]).unwrap();
         let request_body = PairRequestBody {
