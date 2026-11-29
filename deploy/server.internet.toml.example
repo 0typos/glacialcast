@@ -1,5 +1,6 @@
-# Internet-facing native relay. Noise XX protects both listeners; signed mode
-# limits admission to devices issued by the configured offline CA.
+# Internet-facing native relay. Noise XX protects both listeners; allowlist mode
+# admits only the device keys listed in devices_file, one per line, as printed
+# by `gcpub identity` and `gcview --identity`.
 [listeners]
 publisher = "0.0.0.0:8900"
 viewer = "0.0.0.0:8899"
@@ -9,6 +10,5 @@ bytes_per_stream = 104857600
 seconds_per_stream = 86400
 
 [access]
-mode = "signed"
-authority_file = "/etc/glacialcast/relay-ca.pub"
-revocations_file = "/etc/glacialcast/relay.crl"
+mode = "allowlist"
+devices_file = "/etc/glacialcast/allowed-devices"

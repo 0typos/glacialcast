@@ -7,9 +7,8 @@ use crate::{
 use anyhow::{Context, Result};
 use glacialcast_protocol::{
     NoiseKeypair, NoiseSocket,
-    credential::CredentialRole,
     envelope::KeyEnvelope,
-    identity::{IDENTITY_ID_LEN, IdentityPublic},
+    identity::{DeviceRole, IDENTITY_ID_LEN, IdentityPublic},
     native::NativeObject,
     responder_handshake_xx,
     wire::{
@@ -185,7 +184,8 @@ impl NativeRelayService {
             Ok(hello_message) => hello_message,
             Err(error) => {
                 // A peer on another protocol version sends a hello this one cannot decode.
-                // The error message's own encoding has not changed, so it can read why.
+                // It is told the version required; a peer too old to decode this error
+                // still sees the connection close.
                 send_publisher_error(
                     &mut socket,
                     RelayErrorCode::ProtocolViolation,
@@ -209,10 +209,9 @@ impl NativeRelayService {
         };
         let admission = match self.inner.access.admit(
             &hello,
-            CredentialRole::Publisher,
+            DeviceRole::Publisher,
             &remote_noise_key,
             &self.inner.noise_identity.public,
-            glacialcast_protocol::now_ms(),
         ) {
             Ok(admission) => admission,
             Err(error) => {
@@ -269,49 +268,31 @@ impl NativeRelayService {
             .id()
             .context("fingerprinting publisher identity")?;
         loop {
-            if let Err(error) = self
-                .inner
-                .access
-                .ensure_active(admission, glacialcast_protocol::now_ms())
-            {
+            if let Err(error) = self.inner.access.ensure_active(admission) {
                 send_publisher_error(
                     socket,
-                    active_credential_error_code(admission),
+                    RelayErrorCode::Unauthorized,
                     "publisher access is no longer valid",
                 )
                 .await?;
                 return Err(error.into());
             }
-            let message = match read_publisher_until_expiry(
-                socket,
-                admission.expires_at_ms,
+            let message = match read_or_idle(
+                socket.read::<PublisherMessage>(),
                 self.inner.limits.idle_timeout,
             )
             .await
             {
                 Ok(message) => message,
-                Err(SessionReadError::Expired) => {
-                    send_publisher_error(
-                        socket,
-                        RelayErrorCode::CredentialExpired,
-                        "publisher credential expired",
-                    )
-                    .await?;
-                    anyhow::bail!("publisher credential expired");
-                }
                 Err(SessionReadError::Idle) => anyhow::bail!("publisher session idle timeout"),
                 Err(SessionReadError::Protocol(error)) => return Err(error),
             };
-            // The read can wait a long time; a device removed or revoked meanwhile must not
+            // The read can wait a long time; a device removed from the allowlist meanwhile must not
             // have the message it then sends acted on.
-            if let Err(error) = self
-                .inner
-                .access
-                .ensure_active(admission, glacialcast_protocol::now_ms())
-            {
+            if let Err(error) = self.inner.access.ensure_active(admission) {
                 send_publisher_error(
                     socket,
-                    active_credential_error_code(admission),
+                    RelayErrorCode::Unauthorized,
                     "publisher access is no longer valid",
                 )
                 .await?;
@@ -424,7 +405,7 @@ impl NativeRelayService {
     /// # Errors
     ///
     /// Returns an error for Noise, admission, protocol, storage, or I/O failure.
-    /// In allowlist and signed modes a peer receives no catalog data before admission.
+    /// In allowlist mode a peer receives no catalog data before admission.
     pub async fn handle_viewer<S>(&self, mut stream: S) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -447,7 +428,8 @@ impl NativeRelayService {
             Ok(hello_message) => hello_message,
             Err(error) => {
                 // A peer on another protocol version sends a hello this one cannot decode.
-                // The error message's own encoding has not changed, so it can read why.
+                // It is told the version required; a peer too old to decode this error
+                // still sees the connection close.
                 send_viewer_error(
                     &mut socket,
                     RelayErrorCode::ProtocolViolation,
@@ -471,10 +453,9 @@ impl NativeRelayService {
         };
         let admission = match self.inner.access.admit(
             &hello,
-            CredentialRole::Viewer,
+            DeviceRole::Viewer,
             &remote_noise_key,
             &self.inner.noise_identity.public,
-            glacialcast_protocol::now_ms(),
         ) {
             Ok(admission) => admission,
             Err(error) => {
@@ -505,49 +486,31 @@ impl NativeRelayService {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         loop {
-            if let Err(error) = self
-                .inner
-                .access
-                .ensure_active(admission, glacialcast_protocol::now_ms())
-            {
+            if let Err(error) = self.inner.access.ensure_active(admission) {
                 send_viewer_error(
                     socket,
-                    active_credential_error_code(admission),
+                    RelayErrorCode::Unauthorized,
                     "viewer access is no longer valid",
                 )
                 .await?;
                 return Err(error.into());
             }
-            let message = match read_viewer_until_expiry(
-                socket,
-                admission.expires_at_ms,
+            let message = match read_or_idle(
+                socket.read::<ViewerMessage>(),
                 self.inner.limits.idle_timeout,
             )
             .await
             {
                 Ok(message) => message,
-                Err(SessionReadError::Expired) => {
-                    send_viewer_error(
-                        socket,
-                        RelayErrorCode::CredentialExpired,
-                        "viewer credential expired",
-                    )
-                    .await?;
-                    anyhow::bail!("viewer credential expired");
-                }
                 Err(SessionReadError::Idle) => anyhow::bail!("viewer session idle timeout"),
                 Err(SessionReadError::Protocol(error)) => return Err(error),
             };
-            // The read can wait a long time; a device removed or revoked meanwhile must not
+            // The read can wait a long time; a device removed from the allowlist meanwhile must not
             // have the message it then sends acted on.
-            if let Err(error) = self
-                .inner
-                .access
-                .ensure_active(admission, glacialcast_protocol::now_ms())
-            {
+            if let Err(error) = self.inner.access.ensure_active(admission) {
                 send_viewer_error(
                     socket,
-                    active_credential_error_code(admission),
+                    RelayErrorCode::Unauthorized,
                     "viewer access is no longer valid",
                 )
                 .await?;
@@ -650,7 +613,6 @@ impl NativeRelayService {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let expires_at_ms = admission.expires_at_ms;
         let descriptor = self
             .store_call(move |store| store.descriptor(stream_id))
             .await?
@@ -710,23 +672,10 @@ impl NativeRelayService {
 
         let mut last_live_activity = tokio::time::Instant::now();
         loop {
-            if expires_at_ms.is_some_and(|expiry| glacialcast_protocol::now_ms() >= expiry) {
+            if let Err(error) = self.inner.access.ensure_active(admission) {
                 send_viewer_error(
                     socket,
-                    RelayErrorCode::CredentialExpired,
-                    "viewer credential expired",
-                )
-                .await?;
-                anyhow::bail!("viewer credential expired");
-            }
-            if let Err(error) = self
-                .inner
-                .access
-                .ensure_active(admission, glacialcast_protocol::now_ms())
-            {
-                send_viewer_error(
-                    socket,
-                    active_credential_error_code(admission),
+                    RelayErrorCode::Unauthorized,
                     "viewer access is no longer valid",
                 )
                 .await?;
@@ -982,23 +931,11 @@ fn welcome(admission: NativeAdmission) -> RelayWelcome {
         protocol_version: glacialcast_protocol::PROTOCOL_VERSION,
         access_mode: admission.mode,
         relay_time_ms: glacialcast_protocol::now_ms(),
-        credential_expires_at_ms: admission.expires_at_ms,
     }
 }
 
 /// Sent to a peer whose first message does not decode as this protocol version's hello.
 const UNREADABLE_HELLO: &str = "this relay requires GlacialCast protocol version 10";
-
-fn active_credential_error_code(admission: NativeAdmission) -> RelayErrorCode {
-    if admission
-        .expires_at_ms
-        .is_some_and(|expiry| glacialcast_protocol::now_ms() >= expiry)
-    {
-        RelayErrorCode::CredentialExpired
-    } else {
-        RelayErrorCode::Unauthorized
-    }
-}
 
 fn retained_wire(bounds: NativeRetainedBounds) -> RetainedBounds {
     RetainedBounds {
@@ -1075,64 +1012,21 @@ where
 }
 
 enum SessionReadError {
-    Expired,
     Idle,
     Protocol(anyhow::Error),
 }
 
-async fn read_publisher_until_expiry<S>(
-    socket: &mut NoiseSocket<S>,
-    expires_at_ms: Option<i64>,
-    idle_timeout: Duration,
-) -> std::result::Result<PublisherMessage, SessionReadError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    read_until_expiry(
-        socket.read::<PublisherMessage>(),
-        expires_at_ms,
-        idle_timeout,
-    )
-    .await
-}
-
-async fn read_viewer_until_expiry<S>(
-    socket: &mut NoiseSocket<S>,
-    expires_at_ms: Option<i64>,
-    idle_timeout: Duration,
-) -> std::result::Result<ViewerMessage, SessionReadError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    read_until_expiry(socket.read::<ViewerMessage>(), expires_at_ms, idle_timeout).await
-}
-
-async fn read_until_expiry<T, F>(
+/// Reads one message, giving up on a session that stays silent for `idle_timeout`.
+async fn read_or_idle<T, F>(
     read: F,
-    expires_at_ms: Option<i64>,
     idle_timeout: Duration,
 ) -> std::result::Result<T, SessionReadError>
 where
     F: Future<Output = glacialcast_protocol::Result<T>>,
 {
-    match expires_at_ms {
-        None => match tokio::time::timeout(idle_timeout, read).await {
-            Ok(result) => result.map_err(|error| SessionReadError::Protocol(error.into())),
-            Err(_) => Err(SessionReadError::Idle),
-        },
-        Some(expiry) => {
-            let remaining_ms = expiry.saturating_sub(glacialcast_protocol::now_ms());
-            let Ok(remaining_ms) = u64::try_from(remaining_ms) else {
-                return Err(SessionReadError::Expired);
-            };
-            let remaining = Duration::from_millis(remaining_ms);
-            let timeout = remaining.min(idle_timeout);
-            match tokio::time::timeout(timeout, read).await {
-                Ok(result) => result.map_err(|error| SessionReadError::Protocol(error.into())),
-                Err(_) if remaining <= idle_timeout => Err(SessionReadError::Expired),
-                Err(_) => Err(SessionReadError::Idle),
-            }
-        }
+    match tokio::time::timeout(idle_timeout, read).await {
+        Ok(result) => result.map_err(|error| SessionReadError::Protocol(error.into())),
+        Err(_) => Err(SessionReadError::Idle),
     }
 }
 
@@ -1140,7 +1034,6 @@ where
 mod tests {
     use super::*;
     use glacialcast_protocol::{
-        credential::CertificateAuthoritySecret,
         envelope::KeyEnvelope,
         generate_noise_keypair,
         identity::IdentitySecret,
@@ -1173,9 +1066,8 @@ mod tests {
             )
             .is_err()
         );
-        let result = read_until_expiry(
+        let result = read_or_idle(
             std::future::pending::<glacialcast_protocol::Result<()>>(),
-            None,
             Duration::from_millis(1),
         )
         .await;
@@ -1207,14 +1099,7 @@ mod tests {
         let mut socket = NoiseSocket::new(client, transport);
         socket
             .write(&ViewerMessage::Hello(
-                SessionHello::new(
-                    identity,
-                    CredentialRole::Viewer,
-                    &noise.public,
-                    &expected,
-                    None,
-                )
-                .unwrap(),
+                SessionHello::new(identity, DeviceRole::Viewer, &noise.public, &expected).unwrap(),
             ))
             .await
             .unwrap();
@@ -1252,14 +1137,8 @@ mod tests {
         let mut socket = NoiseSocket::new(client, transport);
         socket
             .write(&PublisherMessage::Hello(
-                SessionHello::new(
-                    identity,
-                    CredentialRole::Publisher,
-                    &noise.public,
-                    &expected,
-                    None,
-                )
-                .unwrap(),
+                SessionHello::new(identity, DeviceRole::Publisher, &noise.public, &expected)
+                    .unwrap(),
             ))
             .await
             .unwrap();
@@ -1308,10 +1187,9 @@ mod tests {
             .write(&PublisherMessage::Hello(
                 SessionHello::new(
                     &publisher,
-                    CredentialRole::Publisher,
+                    DeviceRole::Publisher,
                     &publisher_noise.public,
                     &expected,
-                    None,
                 )
                 .unwrap(),
             ))
@@ -1489,25 +1367,48 @@ mod tests {
         let key = victim
             .public()
             .unwrap()
-            .to_device_key(CredentialRole::Viewer)
+            .to_device_key(DeviceRole::Viewer)
             .unwrap();
         let (service, _policy) = allowlist_service(&root, &[key]);
         let noise = generate_noise_keypair().unwrap();
         let mut socket = handshaken_viewer(&service, &noise).await;
         let relay_key = service.noise_public_key();
-        let mut hello = SessionHello::new(
-            &holder,
-            CredentialRole::Viewer,
-            &noise.public,
-            &relay_key,
-            None,
-        )
-        .unwrap();
+        let mut hello =
+            SessionHello::new(&holder, DeviceRole::Viewer, &noise.public, &relay_key).unwrap();
         hello.identity = victim.public().unwrap();
         socket.write(&ViewerMessage::Hello(hello)).await.unwrap();
         assert_eq!(
             expect_refusal(&mut socket).await.code,
             RelayErrorCode::Unauthorized
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unlisted_device_is_refused_and_given_no_catalog() {
+        let root = root();
+        let (listed, stranger) = (IdentitySecret::generate(), IdentitySecret::generate());
+        let key = listed
+            .public()
+            .unwrap()
+            .to_device_key(DeviceRole::Viewer)
+            .unwrap();
+        let (service, _policy) = allowlist_service(&root, &[key]);
+        let noise = generate_noise_keypair().unwrap();
+        let mut socket = handshaken_viewer(&service, &noise).await;
+        let relay_key = service.noise_public_key();
+        let hello =
+            SessionHello::new(&stranger, DeviceRole::Viewer, &noise.public, &relay_key).unwrap();
+        socket.write(&ViewerMessage::Hello(hello)).await.unwrap();
+        assert_eq!(
+            expect_refusal(&mut socket).await.code,
+            RelayErrorCode::Unauthorized
+        );
+        // The relay has closed the session: a catalog request gets nothing back.
+        let _ = socket.write(&ViewerMessage::Catalog).await;
+        assert!(
+            socket.read::<RelayViewerMessage>().await.is_err(),
+            "a refused device must not receive the catalog"
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1519,20 +1420,14 @@ mod tests {
         let key = viewer
             .public()
             .unwrap()
-            .to_device_key(CredentialRole::Viewer)
+            .to_device_key(DeviceRole::Viewer)
             .unwrap();
         let (service, policy) = allowlist_service(&root, &[key]);
         let noise = generate_noise_keypair().unwrap();
         let mut socket = handshaken_viewer(&service, &noise).await;
         let relay_key = service.noise_public_key();
-        let hello = SessionHello::new(
-            &viewer,
-            CredentialRole::Viewer,
-            &noise.public,
-            &relay_key,
-            None,
-        )
-        .unwrap();
+        let hello =
+            SessionHello::new(&viewer, DeviceRole::Viewer, &noise.public, &relay_key).unwrap();
         socket.write(&ViewerMessage::Hello(hello)).await.unwrap();
         assert!(matches!(
             socket.read::<RelayViewerMessage>().await.unwrap(),
@@ -1540,9 +1435,7 @@ mod tests {
         ));
         // The session is idle in its read when the operator removes the device.
         tokio::time::sleep(Duration::from_millis(20)).await;
-        policy
-            .replace_allowed_devices(crate::native_access::AllowedDevices::default())
-            .unwrap();
+        policy.reload(b"").unwrap();
         socket.write(&ViewerMessage::Catalog).await.unwrap();
         assert_eq!(
             expect_refusal(&mut socket).await.code,
@@ -1558,7 +1451,7 @@ mod tests {
         #[derive(serde::Serialize)]
         struct HelloV9 {
             protocol_version: u16,
-            role: CredentialRole,
+            role: DeviceRole,
             identity: IdentityPublic,
             credential: Option<()>,
         }
@@ -1579,7 +1472,7 @@ mod tests {
         socket
             .write(&ViewerMessageV9::Hello(HelloV9 {
                 protocol_version: 9,
-                role: CredentialRole::Viewer,
+                role: DeviceRole::Viewer,
                 identity: IdentitySecret::generate().public().unwrap(),
                 credential: None,
             }))
@@ -1593,65 +1486,6 @@ mod tests {
             "the refusal must name the required version, got {:?}",
             refusal.detail
         );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn signed_relay_rejects_before_exposing_catalog() {
-        let root = root();
-        let store = NativeStore::open(root.clone(), None, None).unwrap();
-        let authority = CertificateAuthoritySecret::generate();
-        let service = NativeRelayService::new(
-            store,
-            NativeAccessPolicy::Signed {
-                authority: authority.public(),
-                revocations: std::sync::Arc::new(std::sync::RwLock::new(None)),
-            },
-            generate_noise_keypair().unwrap(),
-        )
-        .unwrap();
-        let viewer = IdentitySecret::generate();
-        let viewer_noise = generate_noise_keypair().unwrap();
-        let (mut client, server) = tokio::io::duplex(64 * 1024);
-        let expected = service.noise_public_key();
-        let server_service = service.clone();
-        tokio::spawn(async move {
-            let _ = server_service.handle_viewer(server).await;
-        });
-        let (transport, _) = initiator_handshake_xx(&mut client, &viewer_noise.private, |actual| {
-            if actual == &expected {
-                Ok(())
-            } else {
-                Err(glacialcast_protocol::ProtocolError::Noise(
-                    "unexpected relay".into(),
-                ))
-            }
-        })
-        .await
-        .unwrap();
-        let mut socket = NoiseSocket::new(client, transport);
-        socket
-            .write(&ViewerMessage::Hello(
-                SessionHello::new(
-                    &viewer,
-                    CredentialRole::Viewer,
-                    &viewer_noise.public,
-                    &expected,
-                    None,
-                )
-                .unwrap(),
-            ))
-            .await
-            .unwrap();
-        assert!(matches!(
-            socket.read::<RelayViewerMessage>().await.unwrap(),
-            RelayViewerMessage::Error(RelayError {
-                code: RelayErrorCode::Unauthorized,
-                ..
-            })
-        ));
-        let _ = socket.write(&ViewerMessage::Catalog).await;
-        assert!(socket.read::<RelayViewerMessage>().await.is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

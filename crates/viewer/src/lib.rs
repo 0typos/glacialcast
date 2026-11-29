@@ -9,9 +9,8 @@ use clap::Parser;
 use eframe::egui;
 use glacialcast_protocol::{
     NoiseKeypair, NoiseSocket,
-    credential::{CredentialRequest, CredentialRole, NativeCredential},
     cursor::{CursorContext, decode_cursor_batch},
-    identity::{IdentityPublic, IdentitySecret, load_or_create_identity},
+    identity::{DeviceRole, IdentityPublic, IdentitySecret, load_or_create_identity},
     initiator_handshake_xx, load_or_create_noise_keypair,
     native::{
         CodecId, ContentKey, H264EpochPayload, LiveSequenceGuard, NativeObject, NativeObjectKind,
@@ -34,7 +33,6 @@ use tokio::{net::TcpStream, runtime::Runtime, sync::mpsc};
 use uuid::Uuid;
 
 const DEFAULT_VIEWER_PORT: u16 = 8899;
-const MAX_CREDENTIAL_FILE: usize = 64 * 1024;
 const MAX_PENDING_OBJECTS: usize = 256;
 const MAX_PENDING_CIPHERTEXT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CACHED_KEYS: usize = 8_192;
@@ -103,9 +101,6 @@ struct Args {
     /// Private viewer state directory.
     #[arg(long)]
     state_dir: Option<PathBuf>,
-    /// Optional relay-access credential file for a signed relay.
-    #[arg(long)]
-    credential: Option<PathBuf>,
     /// Explicit relay Noise key pin (URL-safe base64).
     #[arg(long)]
     server_key: Option<String>,
@@ -125,12 +120,6 @@ struct Args {
     /// window. The page at that address decodes with the browser's own H.264 decoder.
     #[arg(long, value_name = "ADDR", conflicts_with_all = ["headless", "verify_stream"])]
     serve: Option<SocketAddr>,
-    /// Write a viewer request for an offline relay-access CA and exit.
-    #[arg(long)]
-    credential_request: Option<PathBuf>,
-    /// Subject label placed in `--credential-request`.
-    #[arg(long, default_value = "gcview")]
-    credential_subject: String,
 }
 
 #[derive(Clone)]
@@ -139,7 +128,6 @@ struct ConnectionProfile {
     state_dir: PathBuf,
     identity: Arc<IdentitySecret>,
     noise: NoiseKeypair,
-    credential: Option<NativeCredential>,
     explicit_pin: Option<[u8; 32]>,
     /// Forward decrypted video undecoded as [`Event::Encoded`], for the browser gateway.
     passthrough: bool,
@@ -554,14 +542,11 @@ pub fn run() -> Result<()> {
     std::fs::create_dir_all(&state_dir)?;
     if args.identity {
         let identity = load_or_create_identity(&state_dir.join("identity.key"))?;
-        println!(
-            "{}",
-            identity.public()?.to_device_key(CredentialRole::Viewer)?
-        );
+        println!("{}", identity.public()?.to_device_key(DeviceRole::Viewer)?);
         return Ok(());
     }
     if let Some(key) = &args.trust {
-        let publisher = IdentityPublic::from_device_key(key, CredentialRole::Publisher)?;
+        let publisher = IdentityPublic::from_device_key(key, DeviceRole::Publisher)?;
         trust_publisher(&state_dir, publisher)?;
         let id: String = publisher
             .id()?
@@ -572,7 +557,7 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
     if let Some(key) = &args.distrust {
-        let publisher = IdentityPublic::from_device_key(key, CredentialRole::Publisher)?;
+        let publisher = IdentityPublic::from_device_key(key, DeviceRole::Publisher)?;
         distrust_publisher(&state_dir, publisher)?;
         println!("no longer trusting that publisher; its stream pins are forgotten");
         return Ok(());
@@ -592,31 +577,11 @@ pub fn run() -> Result<()> {
         .or(invite_pin);
     let identity = Arc::new(load_or_create_identity(&state_dir.join("identity.key"))?);
     let noise = load_or_create_noise_keypair(&state_dir.join("noise.key"))?;
-    if let Some(output) = &args.credential_request {
-        let now = glacialcast_protocol::now_ms();
-        let request = CredentialRequest::new(
-            &identity,
-            args.credential_subject,
-            CredentialRole::Viewer,
-            noise.public,
-            now,
-            now.saturating_add(24 * 60 * 60 * 1_000),
-        )?;
-        glacialcast_protocol::private_state::create_private(output, &request.encode()?)?;
-        println!("wrote viewer credential request {}", output.display());
-        return Ok(());
-    }
-    let credential = args
-        .credential
-        .as_deref()
-        .map(|path| NativeCredential::decode(&read_private(path, MAX_CREDENTIAL_FILE)?))
-        .transpose()?;
     let profile = ConnectionProfile {
         endpoint,
         state_dir,
         identity,
         noise,
-        credential,
         explicit_pin,
         passthrough: args.serve.is_some(),
     };
@@ -1051,10 +1016,9 @@ async fn connect(profile: &ConnectionProfile) -> Result<NoiseSocket<TcpStream>> 
         &mut socket,
         &ViewerMessage::Hello(SessionHello::new(
             &profile.identity,
-            CredentialRole::Viewer,
+            DeviceRole::Viewer,
             &profile.noise.public,
             &remote,
-            profile.credential.clone(),
         )?),
     )
     .await?;
@@ -1499,7 +1463,6 @@ mod tests {
             state_dir: root,
             identity: Arc::new(IdentitySecret::generate()),
             noise: glacialcast_protocol::generate_noise_keypair().unwrap(),
-            credential: None,
             explicit_pin: None,
             passthrough: false,
         }

@@ -13,6 +13,3 @@ history_seconds = 86400
 # band. Without an explicit pin, gcpub uses trust on first use and rejects any
 # later key change.
 # ingest_server_key = "URL_SAFE_BASE64_RELAY_NOISE_KEY"
-
-# A signed relay additionally needs a publisher credential:
-# gcpub --native-credential ~/.config/glacialcast/publisher.cred

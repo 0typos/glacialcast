@@ -16,7 +16,7 @@ misinterpreted:
   messages carried by Noise XX.
 - `STREAM_FORMAT_VERSION` covers canonical signed object headers, AEAD
   associated data, key envelopes, stream descriptors, and codec identifiers.
-- Native identity documents, credentials, revocation lists, known-relay state,
+- Native identity documents, device keys, known-relay state,
   and publisher/viewer private state each carry an independent version.
 - The relay catalog snapshot and checksummed journal are internal durable
   formats. A release either reads the preceding format or performs a documented,
@@ -29,7 +29,7 @@ the opaque relay.
 
 ## Change rules
 
-An incompatible wire, stream-object, credential, identity, or retained-storage
+An incompatible wire, stream-object, identity, or retained-storage
 change requires:
 
 1. a major Semantic Versioning increment and the applicable format constant
@@ -37,7 +37,7 @@ change requires:
 2. a clear error for the prior version—silent reinterpretation is forbidden;
 3. updated architecture, security, deployment, and retained-data documentation;
 4. updated golden vectors and bounded parser fuzz targets;
-5. full live, malicious-relay, credential, recovery, native-viewer, and
+5. full live, malicious-relay, admission, recovery, native-viewer, and
    representative Wayland gates.
 
 Appending a field to a Rust type is not assumed compatible with Postcard.
@@ -58,7 +58,7 @@ than being silently ignored.
 | 0.5 / v7 | Browser DASH/CENC format, publisher viewer-key salt, portable `GCO1` objects, and Noise NK publisher ingest. |
 | 0.6 / v8 | Native `gcpub`/`gcrelay`/`gcview`; Noise XX relay transports; persistent device identities; native credentials; verified pairing; publisher-signed AEAD stream format v2; HPKE viewer envelopes; H.264 Annex-B payloads. Browser and portable formats are removed. |
 | 1.0 / v9 | Production native release. Pairing requests, publisher decisions, durable approvals, and revocations are bound to one exact stream; running publishers apply and reload automatic approval policy. |
-| unreleased / v10 | The session hello proves possession of the identity it names. Relays gain allowlist admission by device key. Viewers are authorized only by exchanged device keys; publisher approval policies, the pairing commands, the relay's pairing queue, and the pairing messages are removed, and earlier publisher approval state is refused. |
+| unreleased / v10 | The session hello proves possession of the identity it names. Relays gain allowlist admission by device key. Viewers are authorized only by exchanged device keys; publisher approval policies, the pairing commands, the relay's pairing queue, and the pairing messages are removed, and earlier publisher approval state is refused. Relay-access credentials, the certificate authority commands, and `signed` admission are removed; `allowlist` replaces them. |
 
 Versions 9 and 10 are each a clean break. Earlier peers are rejected before
 normal traffic. Version 10 has not been released: every incompatible change

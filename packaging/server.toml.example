@@ -30,9 +30,3 @@ mode = "public"
 # [access]
 # mode = "allowlist"
 # devices_file = "/etc/glacialcast/allowed-devices"
-
-# For CA admission, replace [access] above with:
-# [access]
-# mode = "signed"
-# authority_file = "/etc/glacialcast/relay-ca.pub"
-# revocations_file = "/etc/glacialcast/relay.crl"

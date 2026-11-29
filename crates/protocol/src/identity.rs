@@ -1,6 +1,5 @@
 //! Persistent publisher and viewer application identities.
 
-use crate::credential::CredentialRole;
 use crate::entropy;
 use crate::private_state::{create_private, read_private};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -83,6 +82,15 @@ pub enum IdentityError {
     Io(#[from] io::Error),
 }
 
+/// Which endpoint of a relay a device uses, and which prefix its device key carries.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum DeviceRole {
+    /// Sends streams through the relay's publisher endpoint.
+    Publisher,
+    /// Receives streams through the relay's viewer endpoint.
+    Viewer,
+}
+
 /// Public application identity that publishers and viewers exchange and pin.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IdentityPublic {
@@ -135,7 +143,7 @@ impl IdentityPublic {
     /// # Errors
     ///
     /// Returns an error if the identity is invalid or cannot be serialized.
-    pub fn to_device_key(&self, role: CredentialRole) -> Result<String, IdentityError> {
+    pub fn to_device_key(&self, role: DeviceRole) -> Result<String, IdentityError> {
         self.validate()?;
         let encoded = URL_SAFE_NO_PAD.encode(postcard::to_stdvec(self)?);
         Ok(format!("{}{encoded}", device_key_prefix(role)))
@@ -150,13 +158,13 @@ impl IdentityPublic {
     ///
     /// Returns an error for another role's prefix, malformed base64, a truncated or
     /// non-canonical encoding, trailing data, or invalid key material.
-    pub fn from_device_key(text: &str, role: CredentialRole) -> Result<Self, IdentityError> {
+    pub fn from_device_key(text: &str, role: DeviceRole) -> Result<Self, IdentityError> {
         let encoded =
             text.trim()
                 .strip_prefix(device_key_prefix(role))
                 .ok_or(IdentityError::DeviceKey(match role {
-                    CredentialRole::Publisher => "expected a publisher key beginning with gcp1:",
-                    CredentialRole::Viewer => "expected a viewer key beginning with gcv1:",
+                    DeviceRole::Publisher => "expected a publisher key beginning with gcp1:",
+                    DeviceRole::Viewer => "expected a viewer key beginning with gcv1:",
                 }))?;
         let bytes = URL_SAFE_NO_PAD
             .decode(encoded)
@@ -393,10 +401,10 @@ pub fn load_or_create_identity(path: &Path) -> Result<IdentitySecret, IdentityEr
 }
 
 /// Prefix of a textual device key for `role`; the digit versions the text format.
-fn device_key_prefix(role: CredentialRole) -> &'static str {
+fn device_key_prefix(role: DeviceRole) -> &'static str {
     match role {
-        CredentialRole::Publisher => "gcp1:",
-        CredentialRole::Viewer => "gcv1:",
+        DeviceRole::Publisher => "gcp1:",
+        DeviceRole::Viewer => "gcv1:",
     }
 }
 
@@ -409,14 +417,14 @@ mod tests {
     #[test]
     fn device_key_round_trips_for_its_own_role_only() {
         let identity = IdentitySecret::generate().public().unwrap();
-        let key = identity.to_device_key(CredentialRole::Viewer).unwrap();
+        let key = identity.to_device_key(DeviceRole::Viewer).unwrap();
         assert!(key.starts_with("gcv1:"));
         assert_eq!(
-            IdentityPublic::from_device_key(&format!(" {key}\n"), CredentialRole::Viewer).unwrap(),
+            IdentityPublic::from_device_key(&format!(" {key}\n"), DeviceRole::Viewer).unwrap(),
             identity
         );
         assert!(
-            IdentityPublic::from_device_key(&key, CredentialRole::Publisher).is_err(),
+            IdentityPublic::from_device_key(&key, DeviceRole::Publisher).is_err(),
             "a viewer key must not be accepted where a publisher key is expected"
         );
     }
@@ -424,7 +432,7 @@ mod tests {
     #[test]
     fn device_key_rejects_truncation_trailing_data_and_invalid_keys() {
         let identity = IdentitySecret::generate().public().unwrap();
-        let key = identity.to_device_key(CredentialRole::Publisher).unwrap();
+        let key = identity.to_device_key(DeviceRole::Publisher).unwrap();
         let reencode = |bytes: &[u8]| format!("gcp1:{}", URL_SAFE_NO_PAD.encode(bytes));
         let bytes = URL_SAFE_NO_PAD.decode(&key["gcp1:".len()..]).unwrap();
         let mut trailing = bytes.clone();
@@ -435,7 +443,7 @@ mod tests {
         for length in 0..bytes.len() {
             let truncated = reencode(&bytes[..length]);
             assert!(
-                IdentityPublic::from_device_key(&truncated, CredentialRole::Publisher).is_err(),
+                IdentityPublic::from_device_key(&truncated, DeviceRole::Publisher).is_err(),
                 "a key truncated to {length} bytes must be rejected"
             );
         }
@@ -454,7 +462,7 @@ mod tests {
             "gcp1:".to_string(),
         ] {
             assert!(
-                IdentityPublic::from_device_key(&malformed, CredentialRole::Publisher).is_err(),
+                IdentityPublic::from_device_key(&malformed, DeviceRole::Publisher).is_err(),
                 "{malformed} must be rejected"
             );
         }

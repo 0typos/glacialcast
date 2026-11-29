@@ -12,7 +12,13 @@ Deploy the relay first. Preserve its Noise identity and data directory, install
 the new `relay.toml`, and verify both listeners. A relay upgraded from a
 version that queued pairing requests warns at startup about a `pairing`
 directory under its data directory; delete it, since nothing reads or expires
-it and it holds viewer identities and network addresses. Version 1 DASH history is moved
+it and it holds viewer identities and network addresses. A relay configured
+with `mode = "signed"` refuses to start: collect each device's key with
+`gcpub identity` and `gcview --identity` into a device list, set
+`mode = "allowlist"` with `devices_file`, and delete the certificate authority's
+public key, its revocation list, and each device's credential file. Remove
+`--native-credential` and `--credential` from any service unit or script; those
+options no longer exist. Version 1 DASH history is moved
 to an incompatible quarantine location rather than migrated or deleted.
 
 Then deploy publisher and viewer devices together. Each protocol version is a
@@ -21,8 +27,7 @@ A publisher upgraded from a version that paired through the relay refuses to
 start until its earlier approval state is moved aside: delete the state
 directory's `config.toml`, move `publisher-state.bin` away, and grant each
 viewer again with `gcpub allow VIEWER_KEY`. Back up device identities and
-approval state as secrets. Never transfer an offline CA private
-key to a relay.
+approval state as secrets.
 
 For rollback, stop every current process before restoring a complete, matching
 backup of the prior binaries, configuration, identity, approval state, and

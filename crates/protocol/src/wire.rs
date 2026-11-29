@@ -2,12 +2,10 @@
 
 use crate::{
     MAX_FRAME_LEN, PROTOCOL_VERSION,
-    credential::{
-        CREDENTIAL_VERSION, CredentialRole, MAX_CREDENTIAL_SUBJECT_LEN, NativeCredential,
-    },
     envelope::KeyEnvelope,
     identity::{
-        IDENTITY_ID_LEN, IdentityError, IdentityPublic, IdentitySecret, SignatureBytes, verify,
+        DeviceRole, IDENTITY_ID_LEN, IdentityError, IdentityPublic, IdentitySecret, SignatureBytes,
+        verify,
     },
     native::{NativeObject, StreamDescriptor},
 };
@@ -42,8 +40,6 @@ pub enum WireError {
 pub enum RelayAccessMode {
     /// Any Noise peer may enumerate metadata and use native relay services.
     Public,
-    /// A valid role credential is required and the catalog otherwise stays hidden.
-    Signed,
     /// Only device identities on the relay's allowlist are admitted.
     Allowlist,
 }
@@ -54,11 +50,9 @@ pub struct SessionHello {
     /// Required native protocol version.
     pub protocol_version: u16,
     /// Endpoint role requested by this connection.
-    pub role: CredentialRole,
-    /// Persistent application identity for public admission or credential binding.
+    pub role: DeviceRole,
+    /// Persistent application identity this session proves it holds.
     pub identity: IdentityPublic,
-    /// Native relay-access credential; optional only when relay policy is public.
-    pub credential: Option<NativeCredential>,
     /// Signature by `identity` over the role and both Noise static keys of this session,
     /// proving that whoever holds the session's Noise key also holds the identity.
     pub proof: SignatureBytes,
@@ -71,7 +65,7 @@ const HELLO_POSSESSION_DOMAIN: &[u8] = b"glacialcast-session-hello-v1";
 #[derive(Serialize)]
 struct HelloPossession<'a> {
     protocol_version: u16,
-    role: CredentialRole,
+    role: DeviceRole,
     client_noise_key: &'a [u8; 32],
     relay_noise_key: &'a [u8; 32],
 }
@@ -85,10 +79,9 @@ impl SessionHello {
     /// Returns an error if the identity is invalid or signing fails.
     pub fn new(
         identity: &IdentitySecret,
-        role: CredentialRole,
+        role: DeviceRole,
         client_noise_key: &[u8; 32],
         relay_noise_key: &[u8; 32],
-        credential: Option<NativeCredential>,
     ) -> Result<Self, IdentityError> {
         let possession = HelloPossession {
             protocol_version: PROTOCOL_VERSION,
@@ -100,7 +93,6 @@ impl SessionHello {
             protocol_version: PROTOCOL_VERSION,
             role,
             identity: identity.public()?,
-            credential,
             proof: identity.sign(HELLO_POSSESSION_DOMAIN, &possession)?,
         })
     }
@@ -133,7 +125,7 @@ impl SessionHello {
         )
     }
 
-    fn validate(&self, expected_role: CredentialRole) -> Result<(), WireError> {
+    fn validate(&self, expected_role: DeviceRole) -> Result<(), WireError> {
         check_version(self.protocol_version)?;
         if self.role != expected_role {
             return Err(WireError::Invalid("session hello has the wrong role"));
@@ -141,22 +133,6 @@ impl SessionHello {
         self.identity
             .validate()
             .map_err(|_| WireError::Invalid("invalid session identity"))?;
-        if let Some(credential) = &self.credential
-            && (credential.body.role != expected_role || credential.body.identity != self.identity)
-        {
-            return Err(WireError::Invalid(
-                "credential role or identity differs from session",
-            ));
-        }
-        if let Some(credential) = &self.credential
-            && (credential.body.version != CREDENTIAL_VERSION
-                || credential.body.subject.is_empty()
-                || credential.body.subject.len() > MAX_CREDENTIAL_SUBJECT_LEN
-                || credential.body.subject.trim() != credential.body.subject
-                || credential.body.subject.chars().any(char::is_control))
-        {
-            return Err(WireError::Invalid("invalid credential metadata"));
-        }
         Ok(())
     }
 }
@@ -170,8 +146,6 @@ pub struct RelayWelcome {
     pub access_mode: RelayAccessMode,
     /// Relay wall clock as Unix milliseconds.
     pub relay_time_ms: i64,
-    /// Credential expiry for this session, if admitted by a signed credential.
-    pub credential_expires_at_ms: Option<i64>,
 }
 
 /// Publisher resume information for one stream after reconnect or restart.
@@ -224,7 +198,7 @@ pub enum PublisherMessage {
 impl PublisherMessage {
     fn validate(&self) -> Result<(), WireError> {
         match self {
-            Self::Hello(hello) => hello.validate(CredentialRole::Publisher),
+            Self::Hello(hello) => hello.validate(DeviceRole::Publisher),
             Self::Resume {
                 publisher_id,
                 streams,
@@ -354,10 +328,6 @@ pub enum SubscriptionStart {
 
 /// Viewer-to-relay control and subscription messages.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the hello is sent once per connection; boxing it would only add an allocation"
-)]
 pub enum ViewerMessage {
     /// Required first message on every viewer connection.
     Hello(SessionHello),
@@ -389,7 +359,7 @@ pub enum ViewerMessage {
 impl ViewerMessage {
     fn validate(&self) -> Result<(), WireError> {
         match self {
-            Self::Hello(hello) => hello.validate(CredentialRole::Viewer),
+            Self::Hello(hello) => hello.validate(DeviceRole::Viewer),
             Self::Subscribe {
                 publisher_id,
                 stream_id,
@@ -501,9 +471,7 @@ impl RelayViewerMessage {
 pub enum RelayErrorCode {
     /// Session was not admitted by relay policy.
     Unauthorized,
-    /// Credential expired during an established session.
-    CredentialExpired,
-    /// Credential has the wrong endpoint role.
+    /// Session used the other endpoint's role.
     WrongRole,
     /// Stream or publisher does not exist or is hidden.
     NotFound,
@@ -615,14 +583,7 @@ fn check_version(version: u16) -> Result<(), WireError> {
 }
 
 fn validate_welcome(welcome: &RelayWelcome) -> Result<(), WireError> {
-    check_version(welcome.protocol_version)?;
-    match (welcome.access_mode, welcome.credential_expires_at_ms) {
-        (RelayAccessMode::Public | RelayAccessMode::Allowlist, None)
-        | (RelayAccessMode::Signed, Some(_)) => Ok(()),
-        _ => Err(WireError::Invalid(
-            "relay welcome admission mode and expiry disagree",
-        )),
-    }
+    check_version(welcome.protocol_version)
 }
 
 fn sorted_unique_streams<I>(stream_ids: I) -> Result<(), WireError>
@@ -653,7 +614,7 @@ mod tests {
     fn viewer_hello_round_trips_and_rejects_wrong_version_or_role() {
         let hello = || {
             let identity = IdentitySecret::generate();
-            SessionHello::new(&identity, CredentialRole::Viewer, &[1; 32], &[2; 32], None).unwrap()
+            SessionHello::new(&identity, DeviceRole::Viewer, &[1; 32], &[2; 32]).unwrap()
         };
         let message = ViewerMessage::Hello(hello());
         let encoded = encode_native_message(&message).unwrap();
@@ -667,7 +628,7 @@ mod tests {
         });
         assert!(encode_native_message(&wrong_version).is_err());
         let wrong_role = ViewerMessage::Hello(SessionHello {
-            role: CredentialRole::Publisher,
+            role: DeviceRole::Publisher,
             ..hello()
         });
         assert!(encode_native_message(&wrong_role).is_err());
@@ -680,8 +641,7 @@ mod tests {
         let vector: serde_json::Value =
             serde_json::from_str(include_str!("../../../test-vectors/protocol-v10.json")).unwrap();
         let identity = IdentitySecret::from_private_bytes([1; 32], [2; 32]).unwrap();
-        let hello =
-            SessionHello::new(&identity, CredentialRole::Viewer, &[6; 32], &[7; 32], None).unwrap();
+        let hello = SessionHello::new(&identity, DeviceRole::Viewer, &[6; 32], &[7; 32]).unwrap();
         let encoded = encode_native_message(&ViewerMessage::Hello(hello)).unwrap();
         assert_eq!(vector["viewer_hello_b64"], URL_SAFE_NO_PAD.encode(encoded));
     }
@@ -689,8 +649,7 @@ mod tests {
     #[test]
     fn hello_proof_binds_identity_role_and_both_noise_keys() {
         let (identity, other) = (IdentitySecret::generate(), IdentitySecret::generate());
-        let hello =
-            SessionHello::new(&identity, CredentialRole::Viewer, &[1; 32], &[2; 32], None).unwrap();
+        let hello = SessionHello::new(&identity, DeviceRole::Viewer, &[1; 32], &[2; 32]).unwrap();
         hello.verify_possession(&[1; 32], &[2; 32]).unwrap();
         assert!(
             hello.verify_possession(&[9; 32], &[2; 32]).is_err(),
@@ -706,7 +665,7 @@ mod tests {
             "naming an identity without its key must be refused"
         );
         let other_role = SessionHello {
-            role: CredentialRole::Publisher,
+            role: DeviceRole::Publisher,
             ..hello
         };
         assert!(other_role.verify_possession(&[1; 32], &[2; 32]).is_err());
@@ -765,36 +724,5 @@ mod tests {
             encode_native_message(&RelayViewerMessage::Catalog(vec![entry.clone(), entry]))
                 .is_err()
         );
-    }
-
-    #[test]
-    fn signed_welcome_requires_expiry_and_public_welcome_forbids_it() {
-        assert!(
-            encode_native_message(&RelayViewerMessage::Welcome(RelayWelcome {
-                protocol_version: PROTOCOL_VERSION,
-                access_mode: RelayAccessMode::Signed,
-                relay_time_ms: 1,
-                credential_expires_at_ms: None,
-            }))
-            .is_err()
-        );
-        assert!(
-            encode_native_message(&RelayViewerMessage::Welcome(RelayWelcome {
-                protocol_version: PROTOCOL_VERSION,
-                access_mode: RelayAccessMode::Public,
-                relay_time_ms: 1,
-                credential_expires_at_ms: Some(2),
-            }))
-            .is_err()
-        );
-        let allowlist = |credential_expires_at_ms| {
-            encode_native_message(&RelayViewerMessage::Welcome(RelayWelcome {
-                protocol_version: PROTOCOL_VERSION,
-                access_mode: RelayAccessMode::Allowlist,
-                relay_time_ms: 1,
-                credential_expires_at_ms,
-            }))
-        };
-        assert!(allowlist(None).is_ok() && allowlist(Some(2)).is_err());
     }
 }

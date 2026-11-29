@@ -16,7 +16,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Helpers shared by the client and server daemon-control implementations.
 pub mod config_path;
-pub mod credential;
 pub mod cursor;
 pub mod daemon;
 mod entropy;
@@ -353,8 +352,8 @@ where
 
 /// Performs the responding side of a mutual-static Noise XX handshake.
 ///
-/// The returned key is the authenticated initiator static key and must be
-/// bound to a valid role credential before application messages are accepted.
+/// The returned key is the authenticated initiator static key. The session hello must prove
+/// that the identity it names signed this key before application messages are accepted.
 ///
 /// # Errors
 ///

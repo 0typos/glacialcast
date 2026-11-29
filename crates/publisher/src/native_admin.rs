@@ -4,9 +4,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use glacialcast_protocol::{
     NoiseKeypair, NoiseSocket,
-    credential::{CredentialRequest, CredentialRole, NativeCredential},
     envelope::KeyEnvelope,
-    identity::{IdentityPublic, IdentitySecret, load_or_create_identity},
+    identity::{DeviceRole, IdentityPublic, IdentitySecret, load_or_create_identity},
     initiator_handshake_xx, load_or_create_noise_keypair,
     private_state::{PrivateLockMode, lock_private, read_private, replace_private},
     trust::KnownRelays,
@@ -23,8 +22,6 @@ use uuid::Uuid;
 
 const STATE_VERSION: u16 = 4;
 const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
-const CREDENTIAL_REQUEST_LIFETIME_MS: i64 = 24 * 60 * 60 * 1_000;
 const NETWORK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Debug, Parser)]
@@ -58,13 +55,6 @@ enum AdminCommand {
     Viewers,
     /// Print this publisher's device key, for a relay allowlist or `gcview --trust`.
     Identity,
-    /// Create a publisher request for an offline relay-access CA.
-    CredentialRequest {
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long, default_value = "gcpub")]
-        subject: String,
-    },
 }
 
 /// Durable viewer grants, and the retained keys still owed to newly granted viewers.
@@ -114,7 +104,6 @@ struct Profile {
     state_dir: PathBuf,
     identity: IdentitySecret,
     noise: NoiseKeypair,
-    credential: Option<NativeCredential>,
     pin: Option<[u8; 32]>,
 }
 
@@ -122,7 +111,7 @@ pub(super) fn is_admin_command() -> bool {
     std::env::args().skip(1).any(|argument| {
         matches!(
             argument.as_str(),
-            "allow" | "revoke" | "viewers" | "identity" | "credential-request"
+            "allow" | "revoke" | "viewers" | "identity"
         )
     })
 }
@@ -163,11 +152,10 @@ fn refuse_removed_policy_file(state_dir: &Path) -> Result<()> {
 pub(super) async fn run_live_approvals(
     relay: String,
     state_dir: PathBuf,
-    credential_path: Option<PathBuf>,
     pin: Option<[u8; 32]>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let profile = match live_profile(relay, &state_dir, credential_path.as_deref(), pin) {
+    let profile = match live_profile(relay, &state_dir, pin) {
         Ok(profile) => profile,
         Err(error) => {
             warn!(error = %format!("{error:#}"), "retained-key worker could not start");
@@ -202,46 +190,20 @@ pub(super) async fn run_live_approvals(
     }
 }
 
-fn live_profile(
-    relay: String,
-    state_dir: &Path,
-    credential_path: Option<&Path>,
-    pin: Option<[u8; 32]>,
-) -> Result<Profile> {
+fn live_profile(relay: String, state_dir: &Path, pin: Option<[u8; 32]>) -> Result<Profile> {
     Ok(Profile {
         relay: normalize_relay(&relay),
         state_dir: state_dir.to_path_buf(),
         identity: load_or_create_identity(&state_dir.join("native-identity.key"))?,
         noise: load_or_create_noise_keypair(&state_dir.join("native-noise.key"))?,
-        credential: credential_path
-            .map(|path| NativeCredential::decode(&read_private(path, MAX_CREDENTIAL_BYTES)?))
-            .transpose()?,
         pin,
     })
 }
 
 /// Runs one administration command against the local state; none of them contacts the relay.
 fn execute(state_dir: &Path, identity: &IdentitySecret, command: AdminCommand) -> Result<()> {
-    let publisher_key = || -> Result<String> {
-        Ok(identity
-            .public()?
-            .to_device_key(CredentialRole::Publisher)?)
-    };
-    if let AdminCommand::CredentialRequest { output, subject } = &command {
-        let noise = load_or_create_noise_keypair(&state_dir.join("native-noise.key"))?;
-        let now = glacialcast_protocol::now_ms();
-        let request = CredentialRequest::new(
-            identity,
-            subject.clone(),
-            CredentialRole::Publisher,
-            noise.public,
-            now,
-            now.saturating_add(CREDENTIAL_REQUEST_LIFETIME_MS),
-        )?;
-        glacialcast_protocol::private_state::create_private(output, &request.encode()?)?;
-        println!("wrote publisher credential request {}", output.display());
-        return Ok(());
-    }
+    let publisher_key =
+        || -> Result<String> { Ok(identity.public()?.to_device_key(DeviceRole::Publisher)?) };
     let state_path = state_dir.join("publisher-state.bin");
     let _state_lock = lock_private(
         &state_dir.join(".publisher-state.lock"),
@@ -250,7 +212,7 @@ fn execute(state_dir: &Path, identity: &IdentitySecret, command: AdminCommand) -
     let mut state = load_state_unlocked(&state_path)?;
     match command {
         AdminCommand::Allow { viewer, stream } => {
-            let viewer = IdentityPublic::from_device_key(&viewer, CredentialRole::Viewer)?;
+            let viewer = IdentityPublic::from_device_key(&viewer, DeviceRole::Viewer)?;
             state.allow(viewer, stream)?;
             save_state_unlocked(&state_path, &state)?;
             eprintln!(
@@ -281,7 +243,6 @@ fn execute(state_dir: &Path, identity: &IdentitySecret, command: AdminCommand) -
             }
         }
         AdminCommand::Identity => println!("{}", publisher_key()?),
-        AdminCommand::CredentialRequest { .. } => unreachable!("handled before loading state"),
     }
     Ok(())
 }
@@ -397,10 +358,9 @@ async fn connect(profile: &Profile) -> Result<NoiseSocket<TcpStream>> {
         &mut socket,
         &PublisherMessage::Hello(SessionHello::new(
             &profile.identity,
-            CredentialRole::Publisher,
+            DeviceRole::Publisher,
             &profile.noise.public,
             &remote,
-            profile.credential.clone(),
         )?),
     )
     .await?;
@@ -526,7 +486,7 @@ impl PublisherState {
             "--stream must name a real stream"
         );
         let in_scope = |grant: &StreamGrant| stream.is_none_or(|stream| grant.stream_id == stream);
-        let viewer_id = match IdentityPublic::from_device_key(viewer, CredentialRole::Viewer) {
+        let viewer_id = match IdentityPublic::from_device_key(viewer, DeviceRole::Viewer) {
             Ok(viewer) => viewer.id()?,
             Err(_) => unique_id(
                 self.approved
@@ -647,7 +607,7 @@ mod tests {
         let mut state = PublisherState::default();
         state.allow(revoked, None).unwrap();
         state.allow(kept, None).unwrap();
-        let key = revoked.to_device_key(CredentialRole::Viewer).unwrap();
+        let key = revoked.to_device_key(DeviceRole::Viewer).unwrap();
         assert_eq!(state.revoke(&key, None).unwrap(), revoked.id().unwrap());
         assert_eq!(state.viewers_for(stream), [kept]);
         assert!(
@@ -670,7 +630,7 @@ mod tests {
         let mut state = PublisherState::default();
         state.allow(viewer(), None).unwrap();
         state.allow(viewer(), None).unwrap();
-        let publisher_key = viewer().to_device_key(CredentialRole::Publisher).unwrap();
+        let publisher_key = viewer().to_device_key(DeviceRole::Publisher).unwrap();
         assert!(state.revoke(&publisher_key, None).is_err());
         assert!(state.revoke("", None).is_err());
         assert!(
@@ -691,7 +651,7 @@ mod tests {
         let mut state = PublisherState::default();
         state.allow(both, Some(stream)).unwrap();
         state.allow(both, None).unwrap();
-        let key = both.to_device_key(CredentialRole::Viewer).unwrap();
+        let key = both.to_device_key(DeviceRole::Viewer).unwrap();
         assert!(
             state.revoke(&key, Some(stream)).is_err(),
             "revoking one stream must not report success while the device can still decrypt it"

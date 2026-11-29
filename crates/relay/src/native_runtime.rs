@@ -9,7 +9,6 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use glacialcast_protocol::{
     config_path::{self, ConfigSource},
-    credential::{CertificateAuthorityPublic, RevocationList},
     encode_noise_public_key, load_or_create_noise_keypair, parse_human_bytes,
 };
 use serde::Deserialize;
@@ -140,23 +139,31 @@ impl Default for RetentionConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
+#[derive(Debug, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 enum AccessConfig {
     /// Any Noise-authenticated connection may use the appropriate endpoint.
-    #[default]
-    Public,
+    // A struct variant, so that a key left over from another mode is refused, not ignored.
+    Public {},
     /// Only the device keys listed in a file may connect.
     Allowlist {
         /// One `gcp1:` or `gcv1:` device key per line; reloaded when it changes.
         devices_file: PathBuf,
     },
-    /// Connections must carry a role- and Noise-key-bound native credential.
+    /// The removed certificate-authority mode, recognized only so that a configuration which
+    /// still asks for it is refused with its replacement instead of a parse error.
     Signed {
-        authority_file: PathBuf,
-        #[serde(default)]
-        revocations_file: Option<PathBuf>,
+        #[serde(default, rename = "authority_file")]
+        _authority_file: Option<PathBuf>,
+        #[serde(default, rename = "revocations_file")]
+        _revocations_file: Option<PathBuf>,
     },
+}
+
+impl Default for AccessConfig {
+    fn default() -> Self {
+        Self::Public {}
+    }
 }
 
 /// Parses configuration and serves native publisher and viewer listeners.
@@ -166,9 +173,6 @@ enum AccessConfig {
 /// Returns an error for invalid configuration, unsafe state, listener failure,
 /// or a failed native service task.
 pub fn run() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("pki") {
-        return crate::native_pki::run();
-    }
     let args = Args::parse();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -237,12 +241,9 @@ async fn serve(args: Args) -> Result<()> {
         return Ok(());
     }
 
-    let revocations_path = match &config.access {
-        AccessConfig::Signed {
-            revocations_file, ..
-        } => revocations_file.clone(),
+    let devices_path = match &config.access {
         AccessConfig::Allowlist { devices_file } => Some(devices_file.clone()),
-        AccessConfig::Public => None,
+        AccessConfig::Public {} | AccessConfig::Signed { .. } => None,
     };
     let access = load_access(config.access)?;
     let reload_access = access.clone();
@@ -313,7 +314,7 @@ async fn serve(args: Args) -> Result<()> {
     let retention = tokio::spawn(run_retention(store, shutdown_rx));
     let access_reload = tokio::spawn(run_access_reload(
         reload_access,
-        revocations_path,
+        devices_path,
         shutdown_tx.subscribe(),
     ));
     tokio::signal::ctrl_c()
@@ -340,10 +341,10 @@ async fn serve(args: Args) -> Result<()> {
 
 async fn run_access_reload(
     access: NativeAccessPolicy,
-    revocations_path: Option<PathBuf>,
+    devices_path: Option<PathBuf>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let Some(path) = revocations_path else {
+    let Some(path) = devices_path else {
         while !*shutdown.borrow() && shutdown.changed().await.is_ok() {}
         return Ok(());
     };
@@ -362,7 +363,7 @@ async fn run_access_reload(
                         if last_bytes.as_ref() == Some(&bytes) {
                             return Ok(None);
                         }
-                        access.reload(&bytes, glacialcast_protocol::now_ms())?;
+                        access.reload(&bytes)?;
                         Ok(Some(bytes))
                     }) {
                     Ok(Some(bytes)) => {
@@ -419,36 +420,18 @@ fn load_config(source: &ConfigSource) -> Result<NativeConfig> {
 
 fn load_access(config: AccessConfig) -> Result<NativeAccessPolicy> {
     match config {
-        AccessConfig::Public => Ok(NativeAccessPolicy::Public),
+        AccessConfig::Public {} => Ok(NativeAccessPolicy::Public),
+        AccessConfig::Signed { .. } => anyhow::bail!(
+            "access mode \"signed\" and its certificate authority were removed; set mode = \
+             \"allowlist\" with devices_file listing the device keys printed by `gcpub identity` \
+             and `gcview --identity`"
+        ),
         AccessConfig::Allowlist { devices_file } => {
             let listed = read_bounded(&devices_file, MAX_PUBLIC_MATERIAL_BYTES, false)?;
             let devices = AllowedDevices::parse(&String::from_utf8_lossy(&listed))
                 .with_context(|| format!("reading {}", devices_file.display()))?;
             Ok(NativeAccessPolicy::Allowlist {
                 devices: std::sync::Arc::new(std::sync::RwLock::new(devices)),
-            })
-        }
-        AccessConfig::Signed {
-            authority_file,
-            revocations_file,
-        } => {
-            let authority = CertificateAuthorityPublic::decode(&read_bounded(
-                &authority_file,
-                MAX_PUBLIC_MATERIAL_BYTES,
-                false,
-            )?)?;
-            let revocations = revocations_file
-                .map(|path| {
-                    RevocationList::decode(&read_bounded(&path, MAX_PUBLIC_MATERIAL_BYTES, false)?)
-                        .map_err(anyhow::Error::from)
-                })
-                .transpose()?;
-            if let Some(list) = &revocations {
-                list.verify_at(&authority, glacialcast_protocol::now_ms())?;
-            }
-            Ok(NativeAccessPolicy::Signed {
-                authority,
-                revocations: std::sync::Arc::new(std::sync::RwLock::new(revocations)),
             })
         }
     }
@@ -480,7 +463,7 @@ mod tests {
     #[test]
     fn defaults_are_public_and_bounded_to_one_day_or_one_hundred_mibibytes() {
         let config = NativeConfig::default();
-        assert!(matches!(config.access, AccessConfig::Public));
+        assert!(matches!(config.access, AccessConfig::Public {}));
         assert_eq!(config.retention.bytes_per_stream, Some(100 * 1024 * 1024));
         assert_eq!(config.retention.seconds_per_stream, Some(86_400));
     }
@@ -501,6 +484,23 @@ mod tests {
             })
             .is_err(),
             "a relay must not start in allowlist mode without a readable list"
+        );
+    }
+
+    #[test]
+    fn removed_signed_mode_is_refused_with_its_replacement() {
+        let config: NativeConfig = toml::from_str(
+            "[access]\nmode = \"signed\"\nauthority_file = \"ca.pub\"\nrevocations_file = \"ca.crl\"",
+        )
+        .unwrap();
+        let refusal = load_access(config.access).unwrap_err().to_string();
+        assert!(refusal.contains("allowlist"), "got {refusal}");
+        assert!(
+            toml::from_str::<NativeConfig>(
+                "[access]\nmode = \"public\"\nauthority_file = \"ca.pub\""
+            )
+            .is_err(),
+            "a leftover authority file under another mode must not be silently ignored"
         );
     }
 

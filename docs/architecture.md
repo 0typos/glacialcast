@@ -62,26 +62,14 @@ that identity's signature over the role and both Noise static keys of the
 session. A peer cannot name another device to hold its streams, fetch its key
 envelopes, or pass an allowlist.
 
-A relay operates in one of three modes:
+A relay operates in one of two modes:
 
 - `allowlist`: admit only the device keys listed in an operator-maintained
   file, each on the endpoint its role names. The relay reloads the file within
   a second of a change; a removed device's subscriptions end within a second and
   nothing further it sends is acted on.
-- `signed`: after Noise, require a valid native credential bound to the Noise
-  client key and carrying the correct `publisher` or `viewer` role. Until then,
-  the catalog is hidden and data operations are denied.
 - `public`: accept any Noise client and expose stream metadata. This does not
   grant a content key.
-
-Native credentials contain a format version, issuer, unique serial, subject,
-role, validity bounds, the subject's Noise, signing, and key-encapsulation
-public keys, and an Ed25519 issuer signature. Long-running sessions disconnect
-at credential expiry. The relay reloads a configured signed revocation list
-every second and rechecks active subscriptions, so a newly revoked credential
-cannot continue receiving data. Invalid replacements preserve the last valid
-list. The relay has only CA public material; CA private keys are managed
-offline with explicit `gcrelay` PKI commands.
 
 A publisher approves viewers by device key only. There is no approval policy
 and the relay takes no part in approval.

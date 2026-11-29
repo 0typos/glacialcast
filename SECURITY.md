@@ -8,7 +8,7 @@ in whatever they had open, so please treat findings here as sensitive.
 Report privately through GitHub's [private vulnerability
 reporting](https://github.com/0typos/glacialcast/security/advisories/new). Do
 not open a public issue for anything that affects stream confidentiality,
-identity or credential validation, relay admission, viewer approval, or object
+identity validation, relay admission, viewer approval, or object
 integrity.
 
 Include the version or commit, platform and compositor, and enough detail to
@@ -52,10 +52,6 @@ The following properties are in scope:
   each on its own endpoint. An unreadable or malformed list keeps the previous
   one. A removed device's subscriptions end within a second and nothing further
   it sends is acted on.
-- **Relay admission fails closed in signed mode.** Native credentials bind the
-  authenticated Noise client key, role, validity period, application keys, and
-  issuer. Missing, expired, revoked, wrongly signed, or wrong-role credentials
-  reveal no catalog and authorize no operation.
 - **Relay admission is not viewing approval.** Being admitted by a relay, in any
   access mode, grants no content key; only `gcpub allow` does.
 - **Revocation stops future access.** The publisher durably revokes the viewer,
@@ -67,7 +63,7 @@ The following properties are in scope:
   unsafe permissions and symlinks.
 
 Memory-safety faults reachable from a hostile relay, publisher, viewer,
-credential, stream object, state file, or retained catalog are in scope. The
+stream object, state file, or retained catalog are in scope. The
 bounded fuzz targets exist for those boundaries.
 
 ## Deliberate limits

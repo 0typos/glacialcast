@@ -58,15 +58,16 @@ headless CI run.
 ## Security acceptance
 
 - Change a learned relay key and confirm publisher/viewer fail closed.
-- Use an absent, expired, wrong-role, wrong-Noise-key, or revoked credential and
-  confirm signed admission reveals no catalog.
+- Connect a device that is not on the allowlist, a device on the wrong endpoint,
+  and a client naming another device's identity, and confirm the relay reveals
+  no catalog to any of them.
 - Tamper with descriptors, envelopes, ciphertext, sequence, or stream identity
   and confirm the viewer rejects it.
 - Confirm a viewer that was never allowed, or was revoked, decodes nothing.
 - Revoke an active viewer and confirm the next group uses a new key and IDR.
 - Restart the publisher while retained keys are owed to a newly allowed viewer
   and confirm delivery resumes.
-- Confirm files containing identities, approvals, credentials, and retained
+- Confirm files containing identities, approvals, and retained
   keys reject symlinks and non-private permissions.
 
 ## Release checklist

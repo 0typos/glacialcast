@@ -28,7 +28,7 @@ unsafe block needs a directly preceding `SAFETY:` comment stating the concrete
 soundness invariant.
 
 Update `docs/architecture.md` for protocol/trust/retention changes,
-`docs/internet-deployment.md` for listener/credential/operational changes, and
+`docs/internet-deployment.md` for listener/admission/operational changes, and
 `docs/testing-demo-guide.md` for gate or acceptance changes. Update CLI help and
 example TOML for every user-visible flag or setting.
 

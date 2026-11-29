@@ -130,9 +130,6 @@ struct Args {
         allow_hyphen_values = true
     )]
     ingest_server_key: Option<String>,
-    /// Native relay-access publisher credential.
-    #[arg(long)]
-    native_credential: Option<PathBuf>,
     /// Publisher key history size bound (default `100MiB`).
     #[arg(long, value_parser = parse_human_bytes)]
     history_bytes: Option<u64>,
@@ -455,7 +452,6 @@ async fn run_client(args: Args, identity: ClientIdentity, daemon_socket: PathBuf
     let _approval_worker = tokio::spawn(native_admin::run_live_approvals(
         args.ingest_addr.clone(),
         client_state_dir(),
-        args.native_credential.clone(),
         identity.ingest_server_key,
         shutdown_rx.clone(),
     ));

@@ -70,14 +70,11 @@ then `gcview --trust NEW_KEY`.
 
 The relay reads `relay.toml`; see `packaging/server.toml.example`. Defaults are
 ports 8900/8899 and 100 MiB or 24 hours retained per stream. `[access]` may be
-`public`, `allowlist`, or `signed`. Allowlist mode admits only the device keys
-in `devices_file`, one per line as printed by `gcpub identity` and
-`gcview --identity`; the relay rereads the file when it changes. Signed mode
-accepts only CA credentials bound to the device identity, Noise key, role,
-validity, and current revocation list. The
+`public` or `allowlist`. Allowlist mode admits only the device keys in
+`devices_file`, one per line as printed by `gcpub identity` and
+`gcview --identity`; the relay rereads the file when it changes. The
 `[limits]` section bounds connections, handshakes, idle sessions, live queues,
 streams, group objects and bytes, envelopes, and global/per-publisher storage.
-In signed mode the relay reloads a valid replacement CRL within one second.
 
 The publisher reads private `client.toml`; see
 `packaging/client.toml.example`. `history_bytes` and `history_seconds` bound the
@@ -85,10 +82,6 @@ private group-key history used to authorize a new viewer. Defaults are 100 MiB
 and 24 hours. One publishing process exclusively owns a state directory;
 monitor threads merge per-stream history under a private file lock.
 Retained-key delivery to a newly allowed viewer uses a durable retry outbox.
-
-Create and use an offline CA with `gcrelay pki create-ca`, device
-`credential-request` commands, `gcrelay pki issue`, and `gcrelay pki revoke`.
-Exact arguments are available through `--help`.
 
 ## Verification and documentation
 

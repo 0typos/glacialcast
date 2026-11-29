@@ -4,10 +4,9 @@ use super::{Args, Capture, EncoderActor, EncoderConfig, StreamIdentity, native_a
 use anyhow::{Context, Result};
 use glacialcast_protocol::{
     NoiseSocket,
-    credential::{CredentialRole, NativeCredential},
     cursor::{CursorBatch, CursorContext, encode_cursor_batch},
     envelope::KeyEnvelope,
-    identity::{IdentitySecret, load_or_create_identity},
+    identity::{DeviceRole, IdentitySecret, load_or_create_identity},
     initiator_handshake_xx, load_or_create_noise_keypair,
     native::{
         CodecId, GroupEncryptor, H264EpochPayload, NativeObjectKind, NewNativeObject,
@@ -27,7 +26,6 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
 const MEDIA_TIMESCALE: u64 = 90_000;
 const KEY_HISTORY_VERSION: u16 = 1;
 const MAX_KEY_HISTORY_BYTES: usize = 16 * 1024 * 1024;
@@ -166,11 +164,6 @@ pub(super) async fn run_native_client(
     let state_dir = super::client_state_dir();
     let publisher = load_or_create_identity(&state_dir.join("native-identity.key"))?;
     let noise = load_or_create_noise_keypair(&state_dir.join("native-noise.key"))?;
-    let credential = args
-        .native_credential
-        .as_deref()
-        .map(|path| NativeCredential::decode(&read_private(path, MAX_CREDENTIAL_BYTES)?))
-        .transpose()?;
     let endpoint = normalize_endpoint(&args.ingest_addr);
     let mut stream = tokio::time::timeout(NETWORK_TIMEOUT, TcpStream::connect(&endpoint))
         .await
@@ -199,10 +192,9 @@ pub(super) async fn run_native_client(
         &mut socket,
         &PublisherMessage::Hello(SessionHello::new(
             &publisher,
-            CredentialRole::Publisher,
+            DeviceRole::Publisher,
             &noise.public,
             &remote,
-            credential,
         )?),
     )
     .await?;
