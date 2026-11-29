@@ -4,7 +4,10 @@
 //! decrypts every object, and forwards the H.264 undecoded; the page only decodes and paints.
 //! Whoever can reach the listener sees the screens, so it binds loopback addresses only.
 
-use super::{Command, ConnectionProfile, EncodedUnit, Event, command_worker, verified_publishers};
+use super::{
+    Command, ConnectionProfile, CursorUpdate, EncodedUnit, Event, command_worker,
+    verified_publishers,
+};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
@@ -43,6 +46,10 @@ const RECORD_HEADER: usize = 30;
 const KIND_CONFIG: u8 = 0;
 const KIND_MEDIA: u8 = 1;
 const KIND_NAME: u8 = 2;
+/// Payload: hotspot x and y (i32 each), width and height (u32 each), then RGBA rows.
+const KIND_CURSOR_IMAGE: u8 = 3;
+/// Payload: x and y in millionths of a frame pixel (i64 each), then a visible flag (u8).
+const KIND_CURSOR_POSITION: u8 = 4;
 
 /// Encodes one record of the `/live` byte stream, little endian: stream id (16), kind (1),
 /// keyframe flag (1), 90 kHz timestamp (8), payload length (4), payload. `gateway.html` parses
@@ -73,10 +80,18 @@ struct Group {
     retained: bool,
 }
 
+/// The newest cursor records of one stream, replayed to a browser that joins.
+#[derive(Default)]
+struct Cursor {
+    image: Option<Bytes>,
+    position: Option<Bytes>,
+}
+
 #[derive(Default)]
 struct Streams {
     names: HashMap<Uuid, Bytes>,
     groups: HashMap<Uuid, Group>,
+    cursors: HashMap<Uuid, Cursor>,
 }
 
 /// State shared by the stream forwarder and every connected browser.
@@ -143,13 +158,50 @@ impl Gateway {
         Ok(())
     }
 
-    /// Returns what a joining browser needs first (names, then each stream's newest group) and
-    /// the live records that follow it without a gap.
+    /// Forwards a cursor update: its image when the publisher sent one, then its position.
+    fn cursor(&self, update: &CursorUpdate) -> Result<()> {
+        let image = update
+            .bitmap
+            .as_ref()
+            .map(|bitmap| {
+                let mut payload = Vec::with_capacity(16 + bitmap.rgba.len());
+                payload.extend(bitmap.hotspot_x.to_le_bytes());
+                payload.extend(bitmap.hotspot_y.to_le_bytes());
+                payload.extend(bitmap.width.to_le_bytes());
+                payload.extend(bitmap.height.to_le_bytes());
+                payload.extend(&bitmap.rgba);
+                record(update.stream_id, KIND_CURSOR_IMAGE, false, 0, &payload)
+            })
+            .transpose()?;
+        let mut payload = Vec::with_capacity(17);
+        payload.extend(update.x_micropixels.to_le_bytes());
+        payload.extend(update.y_micropixels.to_le_bytes());
+        payload.push(u8::from(update.visible));
+        let position = record(update.stream_id, KIND_CURSOR_POSITION, false, 0, &payload)?;
+        let mut streams = self.streams.lock().expect("gateway state poisoned");
+        let cursor = streams.cursors.entry(update.stream_id).or_default();
+        // The publisher repeats the image at each key group; browsers need it only when it changes.
+        if let Some(image) = image
+            && cursor.image.as_ref() != Some(&image)
+        {
+            cursor.image = Some(image.clone());
+            let _ = self.live.send(image);
+        }
+        cursor.position = Some(position.clone());
+        let _ = self.live.send(position);
+        Ok(())
+    }
+
+    /// Returns what a joining browser needs first (names, each stream's newest group, then its
+    /// cursor) and the live records that follow it without a gap.
     fn join(&self) -> (Vec<Bytes>, broadcast::Receiver<Bytes>) {
         let streams = self.streams.lock().expect("gateway state poisoned");
         let mut replay: Vec<Bytes> = streams.names.values().cloned().collect();
         for group in streams.groups.values() {
             replay.extend(group.records.iter().cloned());
+        }
+        for cursor in streams.cursors.values() {
+            replay.extend(cursor.image.iter().chain(&cursor.position).cloned());
         }
         (replay, self.live.subscribe())
     }
@@ -279,6 +331,7 @@ async fn forward_streams(
                 follow_catalog(profile, gateway, &entries, &mut subscribed, commands)
             }
             Event::Encoded(unit) => gateway.publish(&unit),
+            Event::Cursor(update) => gateway.cursor(&update),
             Event::StreamError(stream_id, error) => {
                 tracing::warn!(%stream_id, error, "gateway stream failed");
                 Ok(())
@@ -384,6 +437,39 @@ mod tests {
             payloads,
             [b"B", b"b"],
             "a browser that joins must decode from the newest configuration, never an older group"
+        );
+    }
+
+    #[test]
+    fn late_joiner_receives_the_current_cursor_image_and_position() {
+        use glacialcast_protocol::cursor::CursorBitmap;
+
+        let gateway = Gateway::new(local());
+        let update = |x_micropixels, bitmap| CursorUpdate {
+            stream_id: Uuid::from_u128(7),
+            x_micropixels,
+            y_micropixels: 0,
+            visible: true,
+            bitmap,
+        };
+        let arrow = CursorBitmap {
+            width: 1,
+            height: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![1, 2, 3, 4],
+        };
+        gateway.cursor(&update(1_000_000, Some(arrow))).unwrap();
+        // The publisher sends the image once and positions afterwards.
+        gateway.cursor(&update(2_000_000, None)).unwrap();
+        let (replay, _live) = gateway.join();
+        let kinds: Vec<u8> = replay.iter().map(|record| record[16]).collect();
+        assert_eq!(kinds, [KIND_CURSOR_IMAGE, KIND_CURSOR_POSITION]);
+        assert_eq!(&replay[0][RECORD_HEADER + 16..], [1, 2, 3, 4]);
+        assert_eq!(
+            replay[1][RECORD_HEADER..RECORD_HEADER + 8],
+            2_000_000_i64.to_le_bytes(),
+            "a browser that joins must see where the cursor is now"
         );
     }
 

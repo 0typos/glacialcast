@@ -50,7 +50,7 @@ immediately; an active publisher rotates the group key and forces a new IDR
 before publishing more.
 
 To watch paired streams in a browser instead of the window, run the viewer as a
-local gateway and open the address it prints. It shows live video only,
+local gateway and open the address it prints. It shows live video and the cursor,
 decrypts locally, and accepts loopback addresses only:
 
 ```sh

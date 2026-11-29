@@ -205,8 +205,8 @@ stream's newest keyframe group and then live objects; one that falls a full
 queue behind is disconnected and rejoins at the newest group. The gateway does
 not authenticate browsers, so it binds loopback addresses only and refuses a
 request whose `Host` is not that listener. It serves live video for streams the
-viewer has already paired and shows each one's capture-to-display delay; cursor,
-history, and pairing remain in the window.
+viewer has already paired, draws the cursor over each, and shows its
+capture-to-display delay; history and pairing remain in the window.
 
 After a signed publisher approval, the viewer durably pins that publisher
 identity to the exact stream. A catalog entry that later presents the same

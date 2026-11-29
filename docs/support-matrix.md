@@ -8,7 +8,7 @@
 | Viewer layouts | 1, 2, 4, 6 tiles; tile fullscreen; keyboard switching | Unit/build evidence; four-stream performance host gate pending |
 | Retained playback | Oldest, timestamp slider, explicit live edge | Protocol E2E validated |
 | Relay | Linux native TCP, SQLite durable opaque history | Crash/retention/unit and process E2E validated |
-| Browser viewer | Live video for paired streams through `gcview --serve` on loopback; no cursor, history, or pairing | Experimental: headless Chrome on the development host only |
+| Browser viewer | Live video and cursor for paired streams through `gcview --serve` on loopback; no history or pairing | Experimental: headless Chrome on the development host only |
 | Offline viewer | Not supported | Removed before protocol v9 |
 
 Wayland is the primary viewer and capture target. X11 is a viewer target only;

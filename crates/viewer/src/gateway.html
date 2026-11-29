@@ -16,6 +16,7 @@
           grid-template-columns: repeat(var(--columns, 1), minmax(0, 1fr)); }
   figure { margin: 0; position: relative; min-height: 0; background: var(--tile); overflow: hidden; }
   canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .cursor { position: absolute; width: auto; height: auto; pointer-events: none; display: none; }
   figcaption { position: absolute; left: 0; top: 0; padding: 1px 6px; background: #000a;
                display: flex; gap: 8px; max-width: 100%; white-space: nowrap; }
   .name { color: var(--cyan); overflow: hidden; text-overflow: ellipsis; }
@@ -26,8 +27,8 @@
 <script type="module">
 // Reads the gateway's /live byte stream and decodes each stream with WebCodecs.
 // Record layout (little endian), written by `record` in gateway.rs:
-// stream id (16), kind (1: 0 config, 1 media, 2 name), keyframe (1), 90 kHz timestamp (8),
-// payload length (4), payload.
+// stream id (16), kind (1: 0 config, 1 media, 2 name, 3 cursor image, 4 cursor position),
+// keyframe (1), 90 kHz timestamp (8), payload length (4), payload.
 const HEADER = 30;
 // Pictures queued in a decoder before the page drops to the next key picture: two key groups.
 const MAX_DECODE_QUEUE = 120;
@@ -38,6 +39,9 @@ const streams = new Map();
 const say = (text, error = false) => { status.textContent = text; status.classList.toggle('error', error); };
 const hex = (bytes) => [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 
+// A tile changes size with the window and whenever another stream changes the column count.
+const resized = new ResizeObserver(() => { for (const stream of streams.values()) placeCursor(stream); });
+
 function tile(id) {
   let stream = streams.get(id);
   if (stream) return stream;
@@ -46,11 +50,21 @@ function tile(id) {
   const caption = document.createElement('figcaption');
   const name = Object.assign(document.createElement('span'), { className: 'name', textContent: id.slice(0, 8) });
   const stats = Object.assign(document.createElement('span'), { className: 'stats' });
+  const cursor = Object.assign(document.createElement('canvas'), { className: 'cursor', width: 12, height: 18 });
+  // Shown until the publisher sends the real cursor image, which it repeats at each key group.
+  const arrow = cursor.getContext('2d');
+  arrow.fillStyle = '#fff';
+  arrow.strokeStyle = '#000';
+  arrow.beginPath();
+  arrow.moveTo(0.5, 0.5); arrow.lineTo(0.5, 15.5); arrow.lineTo(4.5, 11.5); arrow.lineTo(11.5, 11.5);
+  arrow.closePath(); arrow.fill(); arrow.stroke();
   caption.append(name, stats);
-  figure.append(canvas, caption);
+  figure.append(canvas, cursor, caption);
   grid.append(figure);
+  resized.observe(figure);
   stream = { figure, canvas, context: canvas.getContext('2d'), name, stats, decoder: null, config: null,
-             needKey: true, frames: 0, bytes: 0, delay: NaN };
+             needKey: true, frames: 0, bytes: 0, delay: NaN,
+             cursor, hotspot: [0, 0], pointer: null, sized: false };
   streams.set(id, stream);
   const count = streams.size;
   grid.style.setProperty('--columns', count <= 1 ? 1 : count <= 4 ? 2 : 3);
@@ -61,6 +75,40 @@ function tile(id) {
 function orderTiles() {
   const byName = (a, b) => a.name.textContent.localeCompare(b.name.textContent);
   for (const stream of [...streams.values()].sort(byName)) grid.append(stream.figure);
+}
+
+// Places the cursor over the picture, which `object-fit: contain` letterboxes inside the tile.
+function placeCursor(stream) {
+  const { canvas, cursor, figure, pointer } = stream;
+  if (!pointer || !pointer.visible || !stream.sized) {
+    cursor.style.display = 'none';
+    return;
+  }
+  const scale = Math.min(figure.clientWidth / canvas.width, figure.clientHeight / canvas.height);
+  const left = (figure.clientWidth - canvas.width * scale) / 2;
+  const top = (figure.clientHeight - canvas.height * scale) / 2;
+  cursor.style.display = 'block';
+  cursor.style.width = cursor.width * scale + 'px';
+  cursor.style.height = cursor.height * scale + 'px';
+  cursor.style.left = left + (pointer.x - stream.hotspot[0]) * scale + 'px';
+  cursor.style.top = top + (pointer.y - stream.hotspot[1]) * scale + 'px';
+}
+
+function cursorImage(stream, payload) {
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const width = view.getUint32(8, true), height = view.getUint32(12, true);
+  if (!width || !height || payload.length !== 16 + width * height * 4) return;
+  stream.hotspot = [view.getInt32(0, true), view.getInt32(4, true)];
+  stream.cursor.width = width;
+  stream.cursor.height = height;
+  const pixels = new Uint8ClampedArray(payload.subarray(16));
+  stream.cursor.getContext('2d').putImageData(new ImageData(pixels, width, height), 0, 0);
+}
+
+function cursorPosition(stream, payload) {
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  stream.pointer = { x: Number(view.getBigInt64(0, true)) / 1e6, y: Number(view.getBigInt64(8, true)) / 1e6,
+                     visible: payload[16] === 1 };
 }
 
 function spsCodec(config) {
@@ -85,7 +133,9 @@ function configure(stream, config) {
       if (stream.canvas.width !== frame.displayWidth || stream.canvas.height !== frame.displayHeight) {
         stream.canvas.width = frame.displayWidth;
         stream.canvas.height = frame.displayHeight;
+        placeCursor(stream);
       }
+      if (!stream.sized) { stream.sized = true; placeCursor(stream); }
       stream.context.drawImage(frame, 0, 0);
       stream.frames++;
       // Publisher times are wall-clock; the difference is capture-to-display delay when both
@@ -105,6 +155,9 @@ function accept(id, kind, key, timestamp, payload) {
   const stream = tile(id);
   if (kind === 2) { stream.name.textContent = new TextDecoder().decode(payload); orderTiles(); return; }
   if (kind === 0) { configure(stream, payload.slice()); return; }
+  if (kind === 3) { cursorImage(stream, payload); placeCursor(stream); return; }
+  if (kind === 4) { cursorPosition(stream, payload); placeCursor(stream); return; }
+  if (kind !== 1) return;
   if (!stream.decoder || stream.decoder.state !== 'configured') return;
   if (stream.decoder.decodeQueueSize > MAX_DECODE_QUEUE) stream.needKey = true;
   if (stream.needKey && !key) return;
