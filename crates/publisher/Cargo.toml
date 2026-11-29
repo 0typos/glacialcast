@@ -36,3 +36,6 @@ zbus.workspace = true
 [[bin]]
 name = "gcpub"
 path = "src/main.rs"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -168,10 +168,12 @@ and codecs fail closed. Canonical decoders reject truncation and trailing data.
 
 ## Capture, decoding, and presentation
 
-The publisher retains the portal/PipeWire capture, damage-aware sampling,
-OpenH264 encoding, and cursor metadata machinery. Native media publication uses
-H.264 Annex-B access units directly rather than wrapping frames in fMP4. Video
-and cursor share the publisher's monotonic media clock.
+The publisher retains the portal/PipeWire capture, OpenH264 encoding, and cursor
+metadata machinery. It samples the screen on a fixed schedule at the requested
+rate. When the compositor sends no new buffer for the idle heartbeat, it encodes
+the held picture again rather than treating silence as a failed stream. Native
+media publication uses H.264 Annex-B access units directly rather than wrapping
+frames in fMP4. Video and cursor share the publisher's monotonic media clock.
 
 `gcview` separates a GUI-independent session/decode/timeline core from an
 eframe/egui shell. Tokio networking and one OpenH264 decoder per active stream

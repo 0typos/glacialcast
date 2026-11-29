@@ -1380,6 +1380,8 @@ struct WaylandPipewireCapture {
     opened: Option<ScreenCastCapture>,
     fps: f64,
     cursor_hz: u64,
+    /// Longest an unchanged picture is held before it is encoded again.
+    idle_heartbeat: Duration,
     /// Frame size the encoder wants, so the readback can shrink on the GPU
     /// rather than moving full-size pixels the CPU is about to discard.
     target_width: u32,
@@ -1400,6 +1402,7 @@ impl WaylandPipewireCapture {
             opened: target.opened,
             fps: args.fps,
             cursor_hz: args.cursor_hz,
+            idle_heartbeat: Duration::from_secs_f64(args.idle_heartbeat_seconds),
             portal_source: args.portal_source,
             screencast_backend: target.backend,
             monitor_name: target.connector,
@@ -1424,6 +1427,7 @@ impl WaylandPipewireCapture {
                     NativePipewireCaptureConfig {
                         fps: self.fps,
                         cursor_hz: self.cursor_hz,
+                        idle_heartbeat: self.idle_heartbeat,
                         target_width: self.target_width,
                         target_height: self.target_height,
                         portal_source: self.portal_source,
@@ -1490,6 +1494,7 @@ struct NativePipewireCapture {
     cursor_latest: watch::Receiver<Option<PipewireCursorSample>>,
     pipewire_error: Arc<Mutex<Option<String>>>,
     last_encoded_serial: u64,
+    idle_heartbeat: Duration,
     last_cursor_serial: u64,
     _screencast_session: ScreenCastSession,
     _pipewire_thread: PipewireThreadStop,
@@ -1503,6 +1508,8 @@ enum NativePipewireFrames {
 struct NativePipewireCaptureConfig<'a> {
     fps: f64,
     cursor_hz: u64,
+    /// Longest an unchanged picture is held before it is encoded again.
+    idle_heartbeat: Duration,
     /// Frame size the encoder wants, so the readback can shrink on the GPU
     /// rather than moving full-size pixels the CPU is about to discard.
     target_width: u32,
@@ -1524,6 +1531,7 @@ impl NativePipewireCapture {
         let NativePipewireCaptureConfig {
             fps,
             cursor_hz,
+            idle_heartbeat,
             target_width,
             target_height,
             portal_source,
@@ -1597,6 +1605,7 @@ impl NativePipewireCapture {
             cursor_latest: cursor_rx,
             pipewire_error,
             last_encoded_serial: 0,
+            idle_heartbeat,
             last_cursor_serial: 0,
             _screencast_session: capture.session,
             _pipewire_thread: pipewire_thread,
@@ -1637,30 +1646,15 @@ impl NativePipewireCapture {
         let NativePipewireFrames::Cpu(latest) = &mut self.latest else {
             bail!("CPU image capture was requested from a DMA-BUF PipeWire stream");
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(err) = self
-                .pipewire_error
-                .lock()
-                .expect("PipeWire error mutex poisoned")
-                .clone()
-            {
-                bail!("PipeWire stream failed: {err}");
-            }
-
-            if let Some(frame) = latest.borrow().clone()
-                && frame.serial != self.last_encoded_serial
-            {
-                self.last_encoded_serial = frame.serial;
-                return Ok(frame);
-            }
-
-            if Instant::now() >= deadline {
-                bail!("timed out waiting for a PipeWire frame from portal stream");
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let _ = timeout(remaining, latest.changed()).await;
-        }
+        let frame = next_raw_frame(
+            latest,
+            &self.pipewire_error,
+            self.last_encoded_serial,
+            self.idle_heartbeat,
+        )
+        .await?;
+        self.last_encoded_serial = frame.serial;
+        Ok(frame)
     }
 
     async fn next_encoded_frame(
@@ -1730,6 +1724,47 @@ impl NativePipewireCapture {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let _ = timeout(remaining, latest.changed()).await;
+        }
+    }
+}
+
+/// Longest wait for a stream's first frame before the capture is treated as failed.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Waits for the next frame to encode: a new one, or the held one again once `heartbeat` passes
+/// without a new buffer.
+///
+/// A compositor that sends buffers only on damage is silent while the screen is unchanged.
+/// Encoding the held picture again keeps the stream alive. Only a stream that never produced a
+/// frame, reported an error, or lost its capture thread fails.
+async fn next_raw_frame(
+    latest: &mut watch::Receiver<Option<RawFrame>>,
+    pipewire_error: &Mutex<Option<String>>,
+    last_encoded_serial: u64,
+    heartbeat: Duration,
+) -> Result<RawFrame> {
+    let started = tokio::time::Instant::now();
+    loop {
+        if let Some(error) = pipewire_error
+            .lock()
+            .expect("PipeWire error mutex poisoned")
+            .clone()
+        {
+            bail!("PipeWire stream failed: {error}");
+        }
+        let waited = started.elapsed();
+        let wake_after = match latest.borrow_and_update().as_ref() {
+            Some(frame) if frame.serial != last_encoded_serial || waited >= heartbeat => {
+                return Ok(frame.clone());
+            }
+            Some(_) => heartbeat,
+            None if waited >= FIRST_FRAME_TIMEOUT => {
+                bail!("timed out waiting for a PipeWire frame from portal stream");
+            }
+            None => FIRST_FRAME_TIMEOUT,
+        };
+        if let Ok(Err(_)) = timeout(wake_after.saturating_sub(waited), latest.changed()).await {
+            bail!("PipeWire capture thread stopped");
         }
     }
 }
@@ -3125,6 +3160,11 @@ fn run_pipewire_loop(
             info!(?old, ?new, "PipeWire stream state changed");
             if let pw::stream::StreamState::Error(error) = new {
                 record_pipewire_error(user_data, error);
+            } else if matches!(old, pw::stream::StreamState::Streaming)
+                && matches!(new, pw::stream::StreamState::Unconnected)
+            {
+                // Silence no longer fails a stream, so a lost source must be reported here.
+                record_pipewire_error(user_data, "PipeWire stream disconnected".to_string());
             }
         })
         .param_changed(move |stream, user_data, id, param| {
@@ -5654,6 +5694,69 @@ mod tests {
             None,
             "a frame inside the restarted interval must be skipped"
         );
+    }
+
+    fn raw_frame(serial: u64) -> RawFrame {
+        RawFrame {
+            serial,
+            width: 2,
+            height: 2,
+            stride: 8,
+            format: RawFrameFormat::Rgbx,
+            data: vec![0; 16],
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unchanged_screen_is_encoded_again_after_the_heartbeat() {
+        let (_sender, mut latest) = watch::channel(Some(raw_frame(7)));
+        let started = tokio::time::Instant::now();
+        let frame = next_raw_frame(&mut latest, &Mutex::new(None), 7, Duration::from_secs(30))
+            .await
+            .expect("a silent stream that already produced a frame must not fail");
+        assert_eq!(frame.serial, 7);
+        assert_eq!(started.elapsed(), Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_frame_is_encoded_without_waiting_for_the_heartbeat() {
+        let (sender, mut latest) = watch::channel(Some(raw_frame(7)));
+        let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            sender.send(Some(raw_frame(8))).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let frame = next_raw_frame(&mut latest, &Mutex::new(None), 7, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(frame.serial, 8);
+        assert_eq!(started.elapsed(), Duration::from_millis(40));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_that_never_produces_a_frame_fails() {
+        let (_sender, mut latest) = watch::channel(None);
+        let error = next_raw_frame(&mut latest, &Mutex::new(None), 0, Duration::from_secs(300))
+            .await
+            .err()
+            .expect("the wait must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("timed out waiting for a PipeWire frame")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopped_capture_thread_fails_instead_of_repeating_the_held_frame() {
+        let (sender, mut latest) = watch::channel(Some(raw_frame(7)));
+        drop(sender);
+        let error = next_raw_frame(&mut latest, &Mutex::new(None), 7, Duration::from_secs(30))
+            .await
+            .err()
+            .expect("the wait must fail");
+        assert!(error.to_string().contains("capture thread stopped"));
     }
 
     #[test]
