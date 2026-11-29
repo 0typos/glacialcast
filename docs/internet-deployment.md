@@ -68,8 +68,8 @@ Revoking relay admission requires atomically replacing the configured signed
 CRL. The relay checks for a new list every second, verifies it before replacing
 the last valid list, and disconnects an affected active subscription within one
 second. Invalid, missing, expired, or wrong-authority replacements fail closed
-to the last valid list. Revoking stream access uses
-`gcpub revoke VIEWER_PREFIX --stream STREAM_UUID`; the
-running publisher detects the per-stream approval-state change, rotates the
+to the last valid list. Revoking stream access uses `gcpub revoke VIEWER`, with
+`--stream STREAM_UUID` to revoke one stream's grant only; the
+running publisher detects the approval-state change, rotates the
 content key immediately, and forces an IDR. Keys already delivered cannot be
 clawed back.

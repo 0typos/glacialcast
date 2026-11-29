@@ -76,12 +76,20 @@ enum AdminCommand {
     ApproveAll,
     /// Reject one request by ID or unique prefix.
     Deny { request: String },
-    /// Permanently revoke a viewer by identity ID or unique prefix.
+    /// Grant a viewer device access, and print this publisher's key for that viewer to trust.
+    Allow {
+        /// Viewer device key printed by `gcview --identity`.
+        viewer: String,
+        /// Grant only this stream instead of every stream this publisher sends.
+        #[arg(long)]
+        stream: Option<Uuid>,
+    },
+    /// Revoke a viewer by device key, identity ID, or unique ID prefix.
     Revoke {
         viewer: String,
-        /// Stream whose grant is permanently revoked.
+        /// Revoke only this stream's grant instead of every grant the viewer holds.
         #[arg(long)]
-        stream: Uuid,
+        stream: Option<Uuid>,
     },
     /// List approved and revoked viewer identities.
     Viewers,
@@ -125,6 +133,18 @@ struct PublisherStateV2 {
 struct StreamGrant {
     stream_id: Uuid,
     viewer: IdentityPublic,
+}
+
+/// Stream id of a grant that covers every stream this publisher sends.
+// shortcut: a reserved id rather than its own field, to keep the state format unchanged; give
+// grants their own shape when the pairing state is removed from `PublisherState`.
+const ALL_STREAMS: Uuid = Uuid::nil();
+
+impl StreamGrant {
+    /// Whether this grant lets its viewer decrypt `stream_id`.
+    fn covers(&self, stream_id: Uuid) -> bool {
+        self.stream_id == ALL_STREAMS || self.stream_id == stream_id
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -181,6 +201,7 @@ pub(super) fn is_admin_command() -> bool {
         matches!(
             argument.as_str(),
             "requests"
+                | "allow"
                 | "approve"
                 | "approve-all"
                 | "deny"
@@ -328,7 +349,7 @@ async fn execute(profile: Profile, policy: ApprovalPolicy, command: AdminCommand
     let mut state = load_state_unlocked(&state_path)?;
     let offline_command = matches!(
         &command,
-        AdminCommand::Viewers | AdminCommand::Revoke { .. }
+        AdminCommand::Viewers | AdminCommand::Revoke { .. } | AdminCommand::Allow { .. }
     );
     if !offline_command {
         flush_outbox(&profile, &mut state, &state_path).await?;
@@ -336,6 +357,7 @@ async fn execute(profile: Profile, policy: ApprovalPolicy, command: AdminCommand
         save_state_unlocked(&state_path, &state)?;
         flush_outbox(&profile, &mut state, &state_path).await?;
     }
+    let mut publisher_key = None;
     match command {
         AdminCommand::Requests => print_requests(&state)?,
         AdminCommand::Approve { request } => {
@@ -356,38 +378,53 @@ async fn execute(profile: Profile, policy: ApprovalPolicy, command: AdminCommand
         AdminCommand::Deny { request } => {
             decide(&profile, &mut state, &request, false).await?;
         }
+        AdminCommand::Allow { viewer, stream } => {
+            let viewer = IdentityPublic::from_device_key(&viewer, CredentialRole::Viewer)?;
+            state.allow(viewer, stream)?;
+            eprintln!(
+                "allowed viewer {} for {}; give it the publisher key below with `gcview --trust`",
+                hex(&viewer.id()?),
+                stream.map_or_else(|| "every stream".to_string(), |stream| stream.to_string()),
+            );
+            publisher_key = Some(
+                profile
+                    .identity
+                    .public()?
+                    .to_device_key(CredentialRole::Publisher)?,
+            );
+        }
         AdminCommand::Revoke { viewer, stream } => {
-            let index = unique_grant(&state.approved, stream, &viewer)?;
-            let removed = state.approved.remove(index);
-            let viewer_id = removed.viewer.id()?;
-            let revoked = RevokedGrant {
-                stream_id: stream,
-                viewer_id,
-            };
-            if !state.revoked.contains(&revoked) {
-                state.revoked.push(revoked);
-                state.revoked.sort_unstable();
-            }
-            state.history_outbox.retain(|grant| {
-                grant.stream_id != stream || grant.viewer.id().ok() != Some(viewer_id)
-            });
+            let viewer_id = state.revoke(&viewer, stream)?;
             println!(
                 "revoked {} from {}; active publication must rotate its group immediately",
                 hex(&viewer_id),
-                stream
+                stream.map_or_else(|| "every stream".to_string(), |stream| stream.to_string()),
             );
         }
         AdminCommand::Viewers => {
             for grant in &state.approved {
-                println!("approved {} {}", grant.stream_id, hex(&grant.viewer.id()?));
+                if grant.stream_id == ALL_STREAMS {
+                    println!("approved every-stream {}", hex(&grant.viewer.id()?));
+                } else {
+                    println!("approved {} {}", grant.stream_id, hex(&grant.viewer.id()?));
+                }
             }
             for grant in &state.revoked {
-                println!("revoked  {} {}", grant.stream_id, hex(&grant.viewer_id));
+                if grant.stream_id == ALL_STREAMS {
+                    println!("revoked  every-stream {}", hex(&grant.viewer_id));
+                } else {
+                    println!("revoked  {} {}", grant.stream_id, hex(&grant.viewer_id));
+                }
             }
         }
         AdminCommand::CredentialRequest { .. } => unreachable!("handled before loading state"),
     }
     save_state_unlocked(&state_path, &state)?;
+    // The key is the only thing `allow` writes to stdout, and only once the grant is durable,
+    // so `gcview --trust "$(gcpub allow ...)"` never passes on anything else.
+    if let Some(publisher_key) = publisher_key {
+        println!("{publisher_key}");
+    }
     if offline_command {
         return Ok(());
     }
@@ -424,14 +461,10 @@ async fn refresh_requests(
             _ => anyhow::bail!("unexpected publisher inbox response"),
         }
     }
-    let revoked: BTreeSet<RevokedGrant> = state.revoked.iter().copied().collect();
     for (request, source_addr) in requests {
         request.verify(glacialcast_protocol::now_ms(), PAIR_LIFETIME_MS)?;
         let request_id = request.id()?;
-        if revoked.contains(&RevokedGrant {
-            stream_id: request.body.stream_id,
-            viewer_id: request.body.viewer.id()?,
-        }) {
+        if state.is_revoked(request.body.stream_id, request.body.viewer.id()?) {
             continue;
         }
         if state
@@ -704,7 +737,10 @@ async fn publish_history_groups(
     let groups: Vec<_> = groups
         .iter()
         .rev()
-        .filter(|group| group.stream_id == stream_id && group.has_published_content())
+        .filter(|group| {
+            (stream_id == ALL_STREAMS || group.stream_id == stream_id)
+                && group.has_published_content()
+        })
         .collect();
     if groups.is_empty() {
         return Ok(());
@@ -742,14 +778,7 @@ async fn publish_history_groups(
 
 fn add_approved(state: &mut PublisherState, stream_id: Uuid, viewer: IdentityPublic) -> Result<()> {
     let id = viewer.id()?;
-    if state
-        .revoked
-        .binary_search(&RevokedGrant {
-            stream_id,
-            viewer_id: id,
-        })
-        .is_ok()
-    {
+    if state.is_revoked(stream_id, id) {
         anyhow::bail!("viewer is permanently revoked for this stream");
     }
     if !state
@@ -956,27 +985,111 @@ fn unique_request(pending: &[PendingPairing], prefix: &str) -> Result<usize> {
     )
 }
 
-fn unique_grant(grants: &[StreamGrant], stream_id: Uuid, prefix: &str) -> Result<usize> {
+impl PublisherState {
+    /// Whether `viewer_id` was revoked for `stream_id` itself or for every stream.
+    fn is_revoked(&self, stream_id: Uuid, viewer_id: [u8; 32]) -> bool {
+        self.revoked.iter().any(|revoked| {
+            revoked.viewer_id == viewer_id
+                && (revoked.stream_id == stream_id || revoked.stream_id == ALL_STREAMS)
+        })
+    }
+
+    /// Grants `viewer` one stream, or every stream when `stream` is `None`.
+    ///
+    /// Allowing a device is the operator's explicit decision to admit it again, so it lifts
+    /// every earlier revocation of that device.
+    fn allow(&mut self, viewer: IdentityPublic, stream: Option<Uuid>) -> Result<()> {
+        anyhow::ensure!(
+            stream != Some(ALL_STREAMS),
+            "--stream must name a real stream"
+        );
+        let viewer_id = viewer.id()?;
+        self.revoked
+            .retain(|revoked| revoked.viewer_id != viewer_id);
+        add_approved(self, stream.unwrap_or(ALL_STREAMS), viewer)
+    }
+
+    /// Removes the grants of the viewer named by a device key, identity ID, or unique ID
+    /// prefix, for one stream or for all of them, and returns that viewer's identity ID.
+    fn revoke(&mut self, viewer: &str, stream: Option<Uuid>) -> Result<[u8; 32]> {
+        anyhow::ensure!(
+            stream != Some(ALL_STREAMS),
+            "--stream must name a real stream"
+        );
+        let in_scope = |grant: &StreamGrant| stream.is_none_or(|stream| grant.stream_id == stream);
+        let viewer_id = match IdentityPublic::from_device_key(viewer, CredentialRole::Viewer) {
+            Ok(viewer) => viewer.id()?,
+            Err(_) => unique_id(
+                self.approved
+                    .iter()
+                    .filter_map(|grant| grant.viewer.id().ok()),
+                viewer,
+            )?,
+        };
+        let holds = |grant: &StreamGrant| grant.viewer.id().ok() == Some(viewer_id);
+        // Removing one stream's grant would leave the every-stream grant covering that stream.
+        if stream.is_some()
+            && self
+                .approved
+                .iter()
+                .any(|grant| holds(grant) && grant.stream_id == ALL_STREAMS)
+        {
+            anyhow::bail!("viewer is allowed for every stream; revoke it without --stream");
+        }
+        if !self
+            .approved
+            .iter()
+            .any(|grant| holds(grant) && in_scope(grant))
+        {
+            anyhow::bail!("viewer holds no matching grant");
+        }
+        for grant in self
+            .approved
+            .iter()
+            .filter(|grant| holds(grant) && in_scope(grant))
+        {
+            let revoked = RevokedGrant {
+                stream_id: grant.stream_id,
+                viewer_id,
+            };
+            if !self.revoked.contains(&revoked) {
+                self.revoked.push(revoked);
+            }
+        }
+        self.revoked.sort_unstable();
+        self.approved
+            .retain(|grant| !(holds(grant) && in_scope(grant)));
+        self.history_outbox
+            .retain(|grant| !(holds(grant) && in_scope(grant)));
+        Ok(viewer_id)
+    }
+
+    /// Every viewer allowed to decrypt `stream_id`, each once.
+    fn viewers_for(&self, stream_id: Uuid) -> Vec<IdentityPublic> {
+        let mut viewers: Vec<IdentityPublic> = self
+            .approved
+            .iter()
+            .filter(|grant| grant.covers(stream_id))
+            .map(|grant| grant.viewer)
+            .collect();
+        // A device may hold both an every-stream grant and one for this stream.
+        viewers.sort_by_key(|viewer| (viewer.signing_key, viewer.kem_key));
+        viewers.dedup();
+        viewers
+    }
+}
+
+/// Resolves a hexadecimal identity ID or unique prefix among `ids`.
+fn unique_id(ids: impl Iterator<Item = [u8; 32]>, prefix: &str) -> Result<[u8; 32]> {
     if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        anyhow::bail!("ID prefix must be hexadecimal");
+        anyhow::bail!("viewer must be a device key or a hexadecimal identity ID prefix");
     }
     let prefix = prefix.to_ascii_lowercase();
-    let matches: Vec<usize> = grants
-        .iter()
-        .enumerate()
-        .filter(|(_, grant)| grant.stream_id == stream_id)
-        .filter_map(|(index, grant)| {
-            grant
-                .viewer
-                .id()
-                .ok()
-                .filter(|id| hex(id).starts_with(&prefix))
-                .map(|_| index)
-        })
-        .collect();
-    match matches.as_slice() {
-        [index] => Ok(*index),
-        [] => anyhow::bail!("no matching ID"),
+    let matches: BTreeSet<[u8; 32]> = ids.filter(|id| hex(id).starts_with(&prefix)).collect();
+    let mut matches = matches.into_iter();
+    match (matches.next(), matches.next()) {
+        (Some(id), None) => Ok(id),
+        (None, _) => anyhow::bail!("no matching ID"),
         _ => anyhow::bail!("ID prefix is ambiguous"),
     }
 }
@@ -985,12 +1098,7 @@ pub(super) fn approved_viewers(
     path: &std::path::Path,
     stream_id: Uuid,
 ) -> Result<Vec<IdentityPublic>> {
-    Ok(load_state(path)?
-        .approved
-        .into_iter()
-        .filter(|grant| grant.stream_id == stream_id)
-        .map(|grant| grant.viewer)
-        .collect())
+    Ok(load_state(path)?.viewers_for(stream_id))
 }
 
 fn unique_index<I>(values: I, prefix: &str) -> Result<usize>
@@ -1034,6 +1142,110 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use glacialcast_protocol::private_state::replace_private;
+
+    fn viewer() -> IdentityPublic {
+        IdentitySecret::generate().public().unwrap()
+    }
+
+    #[test]
+    fn allowed_viewer_can_decrypt_every_stream_unless_the_grant_names_one() {
+        let (everywhere, one_stream) = (viewer(), viewer());
+        let (first, second) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut state = PublisherState::default();
+        state.allow(everywhere, None).unwrap();
+        state.allow(one_stream, Some(first)).unwrap();
+        state.allow(everywhere, Some(first)).unwrap();
+        assert_eq!(state.viewers_for(second), [everywhere]);
+        let on_first = state.viewers_for(first);
+        assert_eq!(on_first.len(), 2, "each allowed device is listed once");
+        assert!(on_first.contains(&everywhere) && on_first.contains(&one_stream));
+        assert_eq!(
+            state.history_outbox.len(),
+            3,
+            "every new grant queues retained keys for its viewer"
+        );
+    }
+
+    #[test]
+    fn revoked_viewer_loses_every_stream_and_is_restored_only_by_allowing_it_again() {
+        let (revoked, kept) = (viewer(), viewer());
+        let stream = Uuid::from_u128(1);
+        let mut state = PublisherState::default();
+        state.allow(revoked, None).unwrap();
+        state.allow(kept, None).unwrap();
+        let key = revoked.to_device_key(CredentialRole::Viewer).unwrap();
+        assert!(
+            state.revoke(&key, Some(stream)).is_err(),
+            "an every-stream grant cannot be narrowed by revoking one stream"
+        );
+        assert_eq!(state.revoke(&key, None).unwrap(), revoked.id().unwrap());
+        assert_eq!(state.viewers_for(stream), [kept]);
+        assert!(
+            state
+                .history_outbox
+                .iter()
+                .all(|grant| grant.viewer == kept)
+        );
+        assert!(
+            state.revoke(&key, None).is_err(),
+            "nothing is left to revoke"
+        );
+        validate_state(&state).unwrap();
+        state.allow(revoked, None).unwrap();
+        assert_eq!(state.viewers_for(stream).len(), 2);
+        assert!(state.revoked.is_empty());
+    }
+
+    #[test]
+    fn revoke_refuses_a_key_of_the_wrong_role_and_an_ambiguous_prefix() {
+        let mut state = PublisherState::default();
+        state.allow(viewer(), None).unwrap();
+        state.allow(viewer(), None).unwrap();
+        let publisher_key = viewer().to_device_key(CredentialRole::Publisher).unwrap();
+        assert!(state.revoke(&publisher_key, None).is_err());
+        assert!(state.revoke("", None).is_err());
+        assert!(
+            unique_id([[0x1a; 32], [0x1b; 32]].into_iter(), "1").is_err(),
+            "a prefix shared by two devices must not pick one"
+        );
+        assert_eq!(
+            unique_id([[0x1a; 32], [0x2b; 32]].into_iter(), "1A").unwrap(),
+            [0x1a; 32]
+        );
+        assert_eq!(state.approved.len(), 2);
+    }
+
+    #[test]
+    fn every_stream_revocation_blocks_a_later_pairing_approval() {
+        let revoked = viewer();
+        let mut state = PublisherState::default();
+        state.allow(revoked, None).unwrap();
+        state.revoke(&hex(&revoked.id().unwrap()), None).unwrap();
+        assert!(state.is_revoked(Uuid::from_u128(9), revoked.id().unwrap()));
+        assert!(
+            add_approved(&mut state, Uuid::from_u128(9), revoked).is_err(),
+            "a device revoked for every stream must not regain one through pairing"
+        );
+        assert!(state.viewers_for(Uuid::from_u128(9)).is_empty());
+    }
+
+    #[test]
+    fn one_stream_cannot_be_revoked_from_under_an_every_stream_grant() {
+        let both = viewer();
+        let stream = Uuid::from_u128(1);
+        let mut state = PublisherState::default();
+        state.allow(both, Some(stream)).unwrap();
+        state.allow(both, None).unwrap();
+        let key = both.to_device_key(CredentialRole::Viewer).unwrap();
+        assert!(
+            state.revoke(&key, Some(stream)).is_err(),
+            "revoking one stream must not report success while the device can still decrypt it"
+        );
+        assert_eq!(state.viewers_for(stream), [both]);
+        state.revoke(&key, None).unwrap();
+        assert!(state.viewers_for(stream).is_empty());
+        assert!(state.allow(both, Some(ALL_STREAMS)).is_err());
+    }
 
     #[test]
     fn request_prefixes_must_be_unique_and_hexadecimal() {
