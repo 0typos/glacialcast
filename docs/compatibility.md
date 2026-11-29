@@ -12,8 +12,8 @@ note stating that the combination is supported.
 GlacialCast version-checks each boundary that can otherwise be silently
 misinterpreted:
 
-- `PROTOCOL_VERSION` covers bounded Postcard publisher/relay, viewer/relay, and
-  relayed publisher/viewer pairing messages carried by Noise XX.
+- `PROTOCOL_VERSION` covers bounded Postcard publisher/relay and viewer/relay
+  messages carried by Noise XX.
 - `STREAM_FORMAT_VERSION` covers canonical signed object headers, AEAD
   associated data, key envelopes, stream descriptors, and codec identifiers.
 - Native identity documents, credentials, revocation lists, known-relay state,
@@ -58,24 +58,26 @@ than being silently ignored.
 | 0.5 / v7 | Browser DASH/CENC format, publisher viewer-key salt, portable `GCO1` objects, and Noise NK publisher ingest. |
 | 0.6 / v8 | Native `gcpub`/`gcrelay`/`gcview`; Noise XX relay transports; persistent device identities; native credentials; verified pairing; publisher-signed AEAD stream format v2; HPKE viewer envelopes; H.264 Annex-B payloads. Browser and portable formats are removed. |
 | 1.0 / v9 | Production native release. Pairing requests, publisher decisions, durable approvals, and revocations are bound to one exact stream; running publishers apply and reload automatic approval policy. |
-| unreleased / v10 | The session hello proves possession of the identity it names. Relays gain allowlist admission by device key. Viewers are authorized only by exchanged device keys; publisher approval policies and the pairing commands are removed, and earlier publisher approval state is refused. |
+| unreleased / v10 | The session hello proves possession of the identity it names. Relays gain allowlist admission by device key. Viewers are authorized only by exchanged device keys; publisher approval policies, the pairing commands, the relay's pairing queue, and the pairing messages are removed, and earlier publisher approval state is refused. |
 
 Versions 9 and 10 are each a clean break. Earlier peers are rejected before
-normal traffic.
+normal traffic. Version 10 has not been released: every incompatible change
+before its release shares that number, so builds from different unreleased
+commits may fail against each other in mid-session rather than at the hello.
+Deploy all three programs from the same commit.
 The relay does not migrate version 1 DASH history. On first v9 startup it moves
 the old store to an explicitly named incompatible quarantine path without
 deleting it, creates an empty version 2 store, and logs the rollback consequence.
 
 ## Golden vectors and fuzzing
 
-Protocol v10 vectors fix canonical identities, credentials, pairing transcripts,
-short authentication strings, signatures, key envelopes, encrypted stream
-objects, and exact Postcard messages for deterministic test keys. No production
+Protocol v10 vectors fix a signed stream descriptor, an encrypted stream
+object, and the exact session hello for deterministic test keys. No production
 secret or random fixture is committed.
 
 Fuzz targets cover every untrusted binary or structured boundary, including
-Noise segmentation, native credentials and revocation lists, pairing messages,
-encrypted stream headers, key envelopes, and H.264 epoch payloads. Parsers must
+Noise segmentation, device keys, native wire messages, cursor batches, and
+H.264 epoch payloads. Parsers must
 cover maximum sizes, truncation, trailing data,
 unknown versions, invalid enums, inconsistent lengths, and authentication
 failure.

@@ -881,7 +881,7 @@ fn load_trusted_publishers_unlocked(path: &Path) -> Result<Vec<IdentityPublic>> 
 }
 
 /// Records that the operator trusts `publisher`: every stream it sends is pinned to it on
-/// first sight, with no pairing.
+/// first sight.
 fn trust_publisher(state_dir: &Path, publisher: IdentityPublic) -> Result<()> {
     let _lock = lock_private(
         &state_dir.join(".trusted-publishers.lock"),
@@ -1124,7 +1124,6 @@ async fn refresh(
                 }
             }
             RelayViewerMessage::InboxComplete => break,
-            RelayViewerMessage::PairOffer(_) | RelayViewerMessage::PairDecision(_) => {}
             RelayViewerMessage::Error(error) => anyhow::bail!("inbox rejected: {}", error.detail),
             _ => anyhow::bail!("unexpected inbox response"),
         }
@@ -1536,7 +1535,7 @@ mod tests {
     }
 
     #[test]
-    fn trusted_publisher_streams_are_pinned_without_pairing_and_others_are_not() {
+    fn trusted_publisher_streams_are_pinned_on_first_sight_and_others_are_not() {
         let root = std::env::temp_dir().join(format!("gcview-trusted-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let profile = test_profile(root.clone());

@@ -10,10 +10,8 @@ use crate::{
         IDENTITY_ID_LEN, IdentityError, IdentityPublic, IdentitySecret, SignatureBytes, verify,
     },
     native::{NativeObject, StreamDescriptor},
-    pairing::{PAIRING_VERSION, PairOffer, PairRequest, PublisherDecision, ViewerConfirmation},
 };
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -109,8 +107,8 @@ impl SessionHello {
 
     /// Verifies that `identity` signed this session's role and Noise static keys.
     ///
-    /// Without it a peer could name any identity: read a publisher's queued requests, hold
-    /// its streams, or pass an identity allowlist. The relay calls this with the client key
+    /// Without it a peer could name any identity: hold another publisher's streams, fetch
+    /// another viewer's key envelopes, or pass an identity allowlist. The relay calls this with the client key
     /// its handshake authenticated and its own static key.
     ///
     /// # Errors
@@ -216,12 +214,6 @@ pub enum PublisherMessage {
     Object(NativeObject),
     /// Publish one viewer-addressed group key envelope.
     KeyEnvelope(KeyEnvelope),
-    /// Deliver a publisher offer in response to a pending request.
-    PairOffer(PairOffer),
-    /// Deliver the publisher's final signed pairing decision.
-    PairDecision(PublisherDecision),
-    /// Fetch queued viewer requests and confirmations for this publisher.
-    FetchPairingInbox,
     /// Keepalive carrying sender wall clock.
     Ping {
         /// Unix milliseconds.
@@ -259,9 +251,7 @@ impl PublisherMessage {
             Self::KeyEnvelope(envelope) => envelope
                 .validate_shape()
                 .map_err(|_| WireError::Invalid("invalid key envelope")),
-            Self::PairOffer(offer) => validate_offer_shape(offer),
-            Self::PairDecision(decision) => validate_decision_shape(decision),
-            Self::FetchPairingInbox | Self::Ping { .. } => Ok(()),
+            Self::Ping { .. } => Ok(()),
         }
     }
 }
@@ -280,24 +270,6 @@ pub enum RelayPublisherMessage {
         /// Inclusive durable sequence.
         committed_through: u64,
     },
-    /// One queued viewer request with informational network metadata.
-    PairRequest {
-        /// Unmodified signed viewer request.
-        request: Box<PairRequest>,
-        /// Network peer address observed by the relay.
-        source_addr: SocketAddr,
-        /// Relay receive time as Unix milliseconds.
-        received_at_ms: i64,
-    },
-    /// Viewer yes confirmation for a pending manual ceremony.
-    ViewerConfirmation(ViewerConfirmation),
-    /// Durable acknowledgement for a publisher pairing record.
-    PairingAck {
-        /// Request affected by the accepted offer or decision.
-        request_id: [u8; 32],
-    },
-    /// Marks the end of the currently queued publisher pairing inbox.
-    PairingInboxComplete,
     /// Stable relay failure.
     Error(RelayError),
     /// Keepalive reply.
@@ -325,19 +297,8 @@ impl RelayPublisherMessage {
             } if stream_id.is_nil() || *committed_through == 0 => {
                 Err(WireError::Invalid("invalid publish acknowledgement"))
             }
-            Self::PairRequest { request, .. } => request
-                .encode()
-                .map(|_| ())
-                .map_err(|_| WireError::Invalid("invalid pairing request")),
-            Self::ViewerConfirmation(confirmation) => validate_confirmation_shape(confirmation),
-            Self::PairingAck { request_id } if *request_id == [0; 32] => {
-                Err(WireError::Invalid("invalid pairing acknowledgement"))
-            }
             Self::Error(error) => error.validate(),
-            Self::PublishAck { .. }
-            | Self::PairingAck { .. }
-            | Self::PairingInboxComplete
-            | Self::Pong { .. } => Ok(()),
+            Self::PublishAck { .. } | Self::Pong { .. } => Ok(()),
         }
     }
 }
@@ -402,11 +363,7 @@ pub enum ViewerMessage {
     Hello(SessionHello),
     /// Request the admitted stream catalog.
     Catalog,
-    /// Queue a signed request for its named publisher.
-    PairRequest(Box<PairRequest>),
-    /// Deliver the viewer's explicit yes confirmation.
-    PairConfirmation(ViewerConfirmation),
-    /// Fetch queued offers, decisions, and envelopes for this viewer.
+    /// Fetch the key envelopes queued for this viewer.
     FetchInbox,
     /// Start one stream on this dedicated connection.
     Subscribe {
@@ -433,11 +390,6 @@ impl ViewerMessage {
     fn validate(&self) -> Result<(), WireError> {
         match self {
             Self::Hello(hello) => hello.validate(CredentialRole::Viewer),
-            Self::PairRequest(request) => request
-                .encode()
-                .map(|_| ())
-                .map_err(|_| WireError::Invalid("invalid pairing request")),
-            Self::PairConfirmation(confirmation) => validate_confirmation_shape(confirmation),
             Self::Subscribe {
                 publisher_id,
                 stream_id,
@@ -466,18 +418,9 @@ pub enum RelayViewerMessage {
     Welcome(RelayWelcome),
     /// Complete currently admitted stream catalog.
     Catalog(Vec<CatalogEntry>),
-    /// Queued publisher offer for manual comparison.
-    PairOffer(PairOffer),
-    /// Queued final publisher decision.
-    PairDecision(PublisherDecision),
     /// Viewer-addressed content-key envelope.
     KeyEnvelope(KeyEnvelope),
-    /// Durable acknowledgement that a viewer pairing record was queued.
-    PairingQueued {
-        /// Request affected by the accepted request or confirmation.
-        request_id: [u8; 32],
-    },
-    /// Marks the end of offers, decisions, and envelopes currently queued.
+    /// Marks the end of the key envelopes currently queued.
     InboxComplete,
     /// Subscription anchor and current retained range.
     SubscriptionStarted {
@@ -525,14 +468,9 @@ impl RelayViewerMessage {
                 }
                 sorted_unique_streams(stream_ids)
             }
-            Self::PairOffer(offer) => validate_offer_shape(offer),
-            Self::PairDecision(decision) => validate_decision_shape(decision),
             Self::KeyEnvelope(envelope) => envelope
                 .validate_shape()
                 .map_err(|_| WireError::Invalid("invalid key envelope")),
-            Self::PairingQueued { request_id } if *request_id == [0; 32] => {
-                Err(WireError::Invalid("invalid queued pairing request ID"))
-            }
             Self::SubscriptionStarted {
                 first_sequence,
                 retained,
@@ -553,10 +491,7 @@ impl RelayViewerMessage {
                 Err(WireError::Invalid("invalid live-tail sequence"))
             }
             Self::Error(error) => error.validate(),
-            Self::PairingQueued { .. }
-            | Self::InboxComplete
-            | Self::Live { .. }
-            | Self::Pong { .. } => Ok(()),
+            Self::InboxComplete | Self::Live { .. } | Self::Pong { .. } => Ok(()),
         }
     }
 }
@@ -702,46 +637,6 @@ where
             ));
         }
         previous = Some(stream_id);
-    }
-    Ok(())
-}
-
-fn validate_offer_shape(offer: &PairOffer) -> Result<(), WireError> {
-    offer
-        .body
-        .publisher
-        .validate()
-        .map_err(|_| WireError::Invalid("invalid offer publisher"))?;
-    if offer.body.version != PAIRING_VERSION
-        || offer.body.request_id == [0; 32]
-        || offer.body.viewer_id == [0; IDENTITY_ID_LEN]
-        || offer.body.nonce == [0; 32]
-        || offer.body.relay_context == [0; 32]
-        || offer.body.expires_at_ms <= offer.body.issued_at_ms
-    {
-        return Err(WireError::Invalid("invalid pair offer"));
-    }
-    Ok(())
-}
-
-fn validate_confirmation_shape(confirmation: &ViewerConfirmation) -> Result<(), WireError> {
-    if confirmation.body.version != PAIRING_VERSION
-        || confirmation.body.request_id == [0; 32]
-        || confirmation.body.transcript_hash == [0; 32]
-        || confirmation.body.viewer_id == [0; IDENTITY_ID_LEN]
-    {
-        return Err(WireError::Invalid("invalid viewer confirmation"));
-    }
-    Ok(())
-}
-
-fn validate_decision_shape(decision: &PublisherDecision) -> Result<(), WireError> {
-    if decision.body.version != PAIRING_VERSION
-        || decision.body.request_id == [0; 32]
-        || decision.body.viewer_id == [0; IDENTITY_ID_LEN]
-        || decision.body.stream_id.is_nil()
-    {
-        return Err(WireError::Invalid("invalid publisher decision"));
     }
     Ok(())
 }

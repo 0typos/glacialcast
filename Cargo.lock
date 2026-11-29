@@ -1393,7 +1393,6 @@ dependencies = [
  "clap",
  "glacialcast-protocol",
  "libc",
- "postcard",
  "rusqlite",
  "serde",
  "thiserror 2.0.20",

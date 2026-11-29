@@ -16,7 +16,6 @@ anyhow.workspace = true
 clap.workspace = true
 glacialcast-protocol = { path = "../protocol", version = "1.0.0" }
 libc.workspace = true
-postcard.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 thiserror.workspace = true

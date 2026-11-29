@@ -59,8 +59,8 @@ Relay admission is separate from publisher-controlled viewing approval.
 
 Every client proves it holds the identity it names: its first message carries
 that identity's signature over the role and both Noise static keys of the
-session. A peer cannot name another device to read its queued requests, hold
-its streams, or pass an allowlist.
+session. A peer cannot name another device to hold its streams, fetch its key
+envelopes, or pass an allowlist.
 
 A relay operates in one of three modes:
 
@@ -84,7 +84,7 @@ list. The relay has only CA public material; CA private keys are managed
 offline with explicit `gcrelay` PKI commands.
 
 A publisher approves viewers by device key only. There is no approval policy
-and no pairing through the relay.
+and the relay takes no part in approval.
 
 ## Device-key exchange
 
@@ -222,8 +222,7 @@ advancing the stream high-water mark. Retention is per stream and
 evicts complete decodable keyframe groups when either the age or byte limit is
 exceeded. Cursor objects and key envelopes cannot outlive their media group.
 
-Pairing queues and envelope indexes are also durable, bounded, expiring, and
-safe under crash/replay. Acknowledgement means the corresponding object and
+Envelope indexes are also durable, bounded, and safe under crash/replay. Acknowledgement means the corresponding object and
 catalog transaction are durable, not merely queued in memory.
 
 Version 1 DASH history is not migrated. A v9 relay detects it, moves it to an

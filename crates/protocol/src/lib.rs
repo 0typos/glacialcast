@@ -14,7 +14,6 @@ use std::io;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-mod auth_words;
 /// Helpers shared by the client and server daemon-control implementations.
 pub mod config_path;
 pub mod credential;
@@ -24,7 +23,6 @@ mod entropy;
 pub mod envelope;
 pub mod identity;
 pub mod native;
-pub mod pairing;
 pub mod private_state;
 pub mod trust;
 pub mod wire;

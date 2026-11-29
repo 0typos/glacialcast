@@ -58,7 +58,6 @@ PY
 )
 
 cargo build -p gcrelay -p gcpub -p gcview
-cargo test -p gcrelay native_service::tests::pairing_request_offer_confirmation_and_decision_queue_while_offline
 
 target/debug/gcrelay \
   --no-config \

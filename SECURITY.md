@@ -56,9 +56,8 @@ The following properties are in scope:
   authenticated Noise client key, role, validity period, application keys, and
   issuer. Missing, expired, revoked, wrongly signed, or wrong-role credentials
   reveal no catalog and authorize no operation.
-- **Relay and viewer-approval trust do not bleed together.** A relay-access CA
-  is not a publisher viewer-approval CA unless the operator explicitly
-  configures the same external issuer for both jobs.
+- **Relay admission is not viewing approval.** Being admitted by a relay, in any
+  access mode, grants no content key; only `gcpub allow` does.
 - **Revocation stops future access.** The publisher durably revokes the viewer,
   rotates the content key, forces a new random-access group, and issues no new
   envelope to that identity.

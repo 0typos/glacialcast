@@ -83,7 +83,7 @@ pub enum IdentityError {
     Io(#[from] io::Error),
 }
 
-/// Public application identity pinned during publisher/viewer pairing.
+/// Public application identity that publishers and viewers exchange and pin.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IdentityPublic {
     /// Identity format version, currently [`IDENTITY_VERSION`].

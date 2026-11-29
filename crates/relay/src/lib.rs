@@ -10,4 +10,3 @@ pub mod native_pki;
 pub mod native_runtime;
 pub mod native_service;
 pub mod native_store;
-pub mod pairing_store;

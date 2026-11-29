@@ -38,7 +38,6 @@ for target in \
   cursor_batch \
   device_key \
   native_wire \
-  pair_request \
   h264_epoch; do
   target_log="${fuzz_log_dir}/${target}.log"
   if [[ "${ephemeral}" == "1" ]]; then

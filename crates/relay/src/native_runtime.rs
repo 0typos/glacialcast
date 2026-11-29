@@ -263,6 +263,14 @@ async fn serve(args: Args) -> Result<()> {
     if let Some(path) = store.quarantined_v1_path() {
         tracing::warn!(path = %path.display(), "quarantined incompatible version 1 store");
     }
+    // Earlier versions queued pairing requests here. Nothing reads or expires them any more.
+    let unused_pairing = store.root().join("pairing");
+    if unused_pairing.exists() {
+        tracing::warn!(
+            path = %unused_pairing.display(),
+            "pairing data from an earlier version is no longer used; delete it, since it holds viewer identities and network addresses"
+        );
+    }
     let service = NativeRelayService::new_with_limits(
         store.clone(),
         access,

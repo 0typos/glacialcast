@@ -205,7 +205,7 @@ impl KeyEnvelope {
 
     /// Verifies and opens this envelope for the intended viewer.
     ///
-    /// `publisher` must be the identity pinned during pairing. Publisher
+    /// `publisher` must be the identity the viewer pinned for this stream. Publisher
     /// signature and all identity bindings are checked before HPKE opening.
     ///
     /// # Errors

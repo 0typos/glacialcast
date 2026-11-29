@@ -9,7 +9,10 @@ and an SPDX SBOM. The browser gateway's page is compiled into `gcview`; the
 archive contains no separate browser assets and no offline viewer.
 
 Deploy the relay first. Preserve its Noise identity and data directory, install
-the new `relay.toml`, and verify both listeners. Version 1 DASH history is moved
+the new `relay.toml`, and verify both listeners. A relay upgraded from a
+version that queued pairing requests warns at startup about a `pairing`
+directory under its data directory; delete it, since nothing reads or expires
+it and it holds viewer identities and network addresses. Version 1 DASH history is moved
 to an incompatible quarantine location rather than migrated or deleted.
 
 Then deploy publisher and viewer devices together. Each protocol version is a

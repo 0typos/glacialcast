@@ -3,7 +3,6 @@
 use crate::{
     native_access::{NativeAccessPolicy, NativeAdmission},
     native_store::{NativeRetainedBounds, NativeStore},
-    pairing_store::PairingStore,
 };
 use anyhow::{Context, Result};
 use glacialcast_protocol::{
@@ -22,7 +21,6 @@ use glacialcast_protocol::{
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    net::SocketAddr,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
@@ -34,7 +32,6 @@ use tokio::{
 use uuid::Uuid;
 
 const SUBSCRIPTION_PAGE: usize = 1_024;
-const PAIRING_REQUEST_LIFETIME_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Hard bounds applied to native relay connections.
 #[derive(Clone, Copy, Debug)]
@@ -70,7 +67,6 @@ struct NativeRelayInner {
     store: NativeStore,
     access: NativeAccessPolicy,
     noise_identity: NoiseKeypair,
-    pairing: PairingStore,
     live: Mutex<HashMap<Uuid, broadcast::Sender<LiveItem>>>,
     online_streams: RwLock<HashSet<Uuid>>,
     limits: NativeServiceLimits,
@@ -142,13 +138,11 @@ impl NativeRelayService {
         noise_identity
             .validate_xx()
             .context("validating native relay Noise identity")?;
-        let pairing = PairingStore::open(store.root().join("pairing"))?;
         Ok(Self {
             inner: Arc::new(NativeRelayInner {
                 store,
                 access,
                 noise_identity,
-                pairing,
                 live: Mutex::new(HashMap::new()),
                 online_streams: RwLock::new(HashSet::new()),
                 limits,
@@ -412,58 +406,6 @@ impl NativeRelayService {
                             .send(LiveItem::Envelope(broadcast_envelope));
                     }
                 }
-                PublisherMessage::PairOffer(offer) => {
-                    if offer.body.publisher != hello.identity {
-                        anyhow::bail!("pair offer publisher identity mismatch");
-                    }
-                    let request_id = offer.body.request_id;
-                    self.pairing_call(move |store| {
-                        store.store_offer(
-                            &offer,
-                            glacialcast_protocol::now_ms(),
-                            PAIRING_REQUEST_LIFETIME_MS,
-                        )
-                    })
-                    .await?;
-                    write_publisher(socket, &RelayPublisherMessage::PairingAck { request_id })
-                        .await?;
-                }
-                PublisherMessage::PairDecision(decision) => {
-                    let request_id = decision.body.request_id;
-                    self.pairing_call(move |store| {
-                        store.store_decision(&decision, glacialcast_protocol::now_ms())
-                    })
-                    .await?;
-                    write_publisher(socket, &RelayPublisherMessage::PairingAck { request_id })
-                        .await?;
-                }
-                PublisherMessage::FetchPairingInbox => {
-                    let identity = hello.identity;
-                    let inbox = self
-                        .pairing_call(move |store| {
-                            store.publisher_inbox(&identity, glacialcast_protocol::now_ms())
-                        })
-                        .await?;
-                    for delivery in inbox.requests {
-                        write_publisher(
-                            socket,
-                            &RelayPublisherMessage::PairRequest {
-                                request: Box::new(delivery.request),
-                                source_addr: delivery.source_addr,
-                                received_at_ms: delivery.received_at_ms,
-                            },
-                        )
-                        .await?;
-                    }
-                    for confirmation in inbox.confirmations {
-                        write_publisher(
-                            socket,
-                            &RelayPublisherMessage::ViewerConfirmation(confirmation),
-                        )
-                        .await?;
-                    }
-                    write_publisher(socket, &RelayPublisherMessage::PairingInboxComplete).await?;
-                }
                 PublisherMessage::Ping { .. } => {
                     write_publisher(
                         socket,
@@ -483,21 +425,7 @@ impl NativeRelayService {
     ///
     /// Returns an error for Noise, admission, protocol, storage, or I/O failure.
     /// In allowlist and signed modes a peer receives no catalog data before admission.
-    pub async fn handle_viewer<S>(&self, stream: S) -> Result<()>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
-        self.handle_viewer_from(stream, SocketAddr::from(([0, 0, 0, 0], 0)))
-            .await
-    }
-
-    /// Serves one viewer connection with its relay-observed source address.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::handle_viewer`]. The address is only
-    /// informational pairing metadata and a rate-limit key, never identity.
-    pub async fn handle_viewer_from<S>(&self, mut stream: S, source_addr: SocketAddr) -> Result<()>
+    pub async fn handle_viewer<S>(&self, mut stream: S) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -564,8 +492,7 @@ impl NativeRelayService {
             &RelayViewerMessage::Welcome(welcome(admission)),
         )
         .await?;
-        self.viewer_loop(&mut socket, &hello, admission, source_addr)
-            .await
+        self.viewer_loop(&mut socket, &hello, admission).await
     }
 
     async fn viewer_loop<S>(
@@ -573,7 +500,6 @@ impl NativeRelayService {
         socket: &mut NoiseSocket<S>,
         hello: &SessionHello,
         admission: NativeAdmission,
-        source_addr: SocketAddr,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -661,64 +587,7 @@ impl NativeRelayService {
                     )
                     .await?;
                 }
-                ViewerMessage::PairRequest(request) => {
-                    if request.body.viewer != hello.identity {
-                        anyhow::bail!("pair request viewer identity mismatch");
-                    }
-                    let requested_stream = request.body.stream_id;
-                    let requested_publisher = request.body.publisher;
-                    let descriptor = self
-                        .store_call(move |store| store.descriptor(requested_stream))
-                        .await?;
-                    if descriptor
-                        .as_ref()
-                        .map(|descriptor| descriptor.body.publisher)
-                        != Some(requested_publisher)
-                    {
-                        send_viewer_error(
-                            socket,
-                            RelayErrorCode::NotFound,
-                            "requested stream is not published by that identity",
-                        )
-                        .await?;
-                        continue;
-                    }
-                    let request_id = request.id()?;
-                    self.pairing_call(move |store| {
-                        store.enqueue_request(
-                            request.as_ref(),
-                            source_addr,
-                            glacialcast_protocol::now_ms(),
-                            PAIRING_REQUEST_LIFETIME_MS,
-                        )
-                    })
-                    .await?;
-                    write_viewer(socket, &RelayViewerMessage::PairingQueued { request_id }).await?;
-                }
-                ViewerMessage::PairConfirmation(confirmation) => {
-                    if confirmation.body.viewer_id != hello.identity.id()? {
-                        anyhow::bail!("pair confirmation viewer identity mismatch");
-                    }
-                    let request_id = confirmation.body.request_id;
-                    self.pairing_call(move |store| {
-                        store.store_confirmation(&confirmation, glacialcast_protocol::now_ms())
-                    })
-                    .await?;
-                    write_viewer(socket, &RelayViewerMessage::PairingQueued { request_id }).await?;
-                }
                 ViewerMessage::FetchInbox => {
-                    let identity = hello.identity;
-                    let inbox = self
-                        .pairing_call(move |store| {
-                            store.viewer_inbox(&identity, glacialcast_protocol::now_ms())
-                        })
-                        .await?;
-                    for offer in inbox.offers {
-                        write_viewer(socket, &RelayViewerMessage::PairOffer(offer)).await?;
-                    }
-                    for decision in inbox.decisions {
-                        write_viewer(socket, &RelayViewerMessage::PairDecision(decision)).await?;
-                    }
                     let recipient_id = hello.identity.id()?;
                     let summaries = self.store_call(NativeStore::summaries).await?;
                     for (stream_id, _) in summaries {
@@ -1029,17 +898,6 @@ impl NativeRelayService {
             .context("native store worker panicked")?
     }
 
-    async fn pairing_call<T, F>(&self, operation: F) -> Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(&PairingStore) -> Result<T> + Send + 'static,
-    {
-        let store = self.inner.pairing.clone();
-        tokio::task::spawn_blocking(move || operation(&store))
-            .await
-            .context("pairing store worker panicked")?
-    }
-
     /// Accepts publisher TCP connections until the watch value becomes true.
     ///
     /// # Errors
@@ -1050,11 +908,9 @@ impl NativeRelayService {
         listener: TcpListener,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        self.serve_listener(
-            listener,
-            &mut shutdown,
-            |service, stream, _peer| async move { service.handle_publisher(stream).await },
-        )
+        self.serve_listener(listener, &mut shutdown, |service, stream| async move {
+            service.handle_publisher(stream).await
+        })
         .await
     }
 
@@ -1068,11 +924,9 @@ impl NativeRelayService {
         listener: TcpListener,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        self.serve_listener(
-            listener,
-            &mut shutdown,
-            |service, stream, peer| async move { service.handle_viewer_from(stream, peer).await },
-        )
+        self.serve_listener(listener, &mut shutdown, |service, stream| async move {
+            service.handle_viewer(stream).await
+        })
         .await
     }
 
@@ -1083,7 +937,7 @@ impl NativeRelayService {
         handler: F,
     ) -> Result<()>
     where
-        F: Fn(Self, TcpStream, SocketAddr) -> Fut + Copy + Send + 'static,
+        F: Fn(Self, TcpStream) -> Fut + Copy + Send + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
         loop {
@@ -1109,7 +963,7 @@ impl NativeRelayService {
                     let service = self.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Err(error) = handler(service, stream, peer).await {
+                        if let Err(error) = handler(service, stream).await {
                             if is_peer_disconnect(&error) {
                                 tracing::debug!(?error, %peer, "native relay peer disconnected");
                                 return;
@@ -1295,7 +1149,6 @@ mod tests {
             CodecId, ContentKey, GroupEncryptor, H264EpochPayload, NativeObjectKind,
             NewNativeObject, StreamDescriptor,
         },
-        pairing::{PairOffer, PairRequest, PublisherDecision, ViewerConfirmation},
         wire::RelayAccessMode,
     };
 
@@ -1803,7 +1656,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pairing_request_offer_confirmation_and_decision_queue_while_offline() {
+    async fn key_envelopes_and_retained_media_reach_a_viewer_that_can_decrypt_them() {
         let root = root();
         let publisher = IdentitySecret::generate();
         let viewer = IdentitySecret::generate();
@@ -1829,210 +1682,14 @@ mod tests {
             generate_noise_keypair().unwrap(),
         )
         .unwrap();
-        let request = PairRequest::new(
-            &viewer,
-            publisher.public().unwrap(),
-            stream_id,
-            "viewer".into(),
-            now,
-            now + PAIRING_REQUEST_LIFETIME_MS,
-        )
-        .unwrap();
-        let request_id = request.id().unwrap();
-
-        let mut viewer_connection =
-            viewer_socket(service.clone(), &viewer, generate_noise_keypair().unwrap()).await;
-        let unknown_stream_request = PairRequest::new(
-            &viewer,
-            publisher.public().unwrap(),
-            Uuid::from_u128(2),
-            "viewer".into(),
-            now,
-            now + PAIRING_REQUEST_LIFETIME_MS,
-        )
-        .unwrap();
-        viewer_connection
-            .write(&ViewerMessage::PairRequest(Box::new(
-                unknown_stream_request,
-            )))
-            .await
-            .unwrap();
-        assert!(matches!(
-            viewer_connection
-                .read::<RelayViewerMessage>()
-                .await
-                .unwrap(),
-            RelayViewerMessage::Error(RelayError {
-                code: RelayErrorCode::NotFound,
-                ..
-            })
-        ));
-        viewer_connection
-            .write(&ViewerMessage::PairRequest(Box::new(request.clone())))
-            .await
-            .unwrap();
-        assert_eq!(
-            viewer_connection
-                .read::<RelayViewerMessage>()
-                .await
-                .unwrap(),
-            RelayViewerMessage::PairingQueued { request_id }
-        );
-        drop(viewer_connection);
-
         let mut publisher_connection = publisher_socket(
             service.clone(),
             &publisher,
             generate_noise_keypair().unwrap(),
         )
         .await;
-        publisher_connection
-            .write(&PublisherMessage::FetchPairingInbox)
-            .await
-            .unwrap();
-        let RelayPublisherMessage::PairRequest {
-            request: delivered, ..
-        } = publisher_connection
-            .read::<RelayPublisherMessage>()
-            .await
-            .unwrap()
-        else {
-            panic!("expected queued pair request");
-        };
-        assert_eq!(*delivered, request);
-        assert_eq!(
-            publisher_connection
-                .read::<RelayPublisherMessage>()
-                .await
-                .unwrap(),
-            RelayPublisherMessage::PairingInboxComplete
-        );
-        let offer = PairOffer::new(
-            &publisher,
-            &request,
-            [7; 32],
-            now + 1,
-            now + PAIRING_REQUEST_LIFETIME_MS,
-            PAIRING_REQUEST_LIFETIME_MS,
-        )
-        .unwrap();
-        publisher_connection
-            .write(&PublisherMessage::PairOffer(offer.clone()))
-            .await
-            .unwrap();
-        assert_eq!(
-            publisher_connection
-                .read::<RelayPublisherMessage>()
-                .await
-                .unwrap(),
-            RelayPublisherMessage::PairingAck { request_id }
-        );
-        drop(publisher_connection);
-
         let mut viewer_connection =
             viewer_socket(service.clone(), &viewer, generate_noise_keypair().unwrap()).await;
-        viewer_connection
-            .write(&ViewerMessage::FetchInbox)
-            .await
-            .unwrap();
-        assert_eq!(
-            viewer_connection
-                .read::<RelayViewerMessage>()
-                .await
-                .unwrap(),
-            RelayViewerMessage::PairOffer(offer.clone())
-        );
-        assert_eq!(
-            viewer_connection
-                .read::<RelayViewerMessage>()
-                .await
-                .unwrap(),
-            RelayViewerMessage::InboxComplete
-        );
-        let confirmation = ViewerConfirmation::approve(&viewer, &request, &offer, now + 2).unwrap();
-        viewer_connection
-            .write(&ViewerMessage::PairConfirmation(confirmation.clone()))
-            .await
-            .unwrap();
-        assert_eq!(
-            viewer_connection
-                .read::<RelayViewerMessage>()
-                .await
-                .unwrap(),
-            RelayViewerMessage::PairingQueued { request_id }
-        );
-
-        let mut publisher_connection = publisher_socket(
-            service.clone(),
-            &publisher,
-            generate_noise_keypair().unwrap(),
-        )
-        .await;
-        publisher_connection
-            .write(&PublisherMessage::FetchPairingInbox)
-            .await
-            .unwrap();
-        assert!(matches!(
-            publisher_connection
-                .read::<RelayPublisherMessage>()
-                .await
-                .unwrap(),
-            RelayPublisherMessage::PairRequest { .. }
-        ));
-        assert_eq!(
-            publisher_connection
-                .read::<RelayPublisherMessage>()
-                .await
-                .unwrap(),
-            RelayPublisherMessage::ViewerConfirmation(confirmation.clone())
-        );
-        assert_eq!(
-            publisher_connection
-                .read::<RelayPublisherMessage>()
-                .await
-                .unwrap(),
-            RelayPublisherMessage::PairingInboxComplete
-        );
-        let decision =
-            PublisherDecision::approve_manual(&publisher, &request, &offer, &confirmation, now + 3)
-                .unwrap();
-        publisher_connection
-            .write(&PublisherMessage::PairDecision(decision.clone()))
-            .await
-            .unwrap();
-        assert_eq!(
-            publisher_connection
-                .read::<RelayPublisherMessage>()
-                .await
-                .unwrap(),
-            RelayPublisherMessage::PairingAck { request_id }
-        );
-
-        viewer_connection
-            .write(&ViewerMessage::FetchInbox)
-            .await
-            .unwrap();
-        assert_eq!(
-            viewer_connection
-                .read::<RelayViewerMessage>()
-                .await
-                .unwrap(),
-            RelayViewerMessage::PairOffer(offer)
-        );
-        assert_eq!(
-            viewer_connection
-                .read::<RelayViewerMessage>()
-                .await
-                .unwrap(),
-            RelayViewerMessage::PairDecision(decision)
-        );
-        assert_eq!(
-            viewer_connection
-                .read::<RelayViewerMessage>()
-                .await
-                .unwrap(),
-            RelayViewerMessage::InboxComplete
-        );
 
         let epoch_id = Uuid::new_v4();
         let descriptor = StreamDescriptor::new(
@@ -2149,20 +1806,6 @@ mod tests {
             .write(&ViewerMessage::FetchInbox)
             .await
             .unwrap();
-        assert!(matches!(
-            viewer_connection
-                .read::<RelayViewerMessage>()
-                .await
-                .unwrap(),
-            RelayViewerMessage::PairOffer(_)
-        ));
-        assert!(matches!(
-            viewer_connection
-                .read::<RelayViewerMessage>()
-                .await
-                .unwrap(),
-            RelayViewerMessage::PairDecision(_)
-        ));
         let RelayViewerMessage::KeyEnvelope(delivered_envelope) = viewer_connection
             .read::<RelayViewerMessage>()
             .await

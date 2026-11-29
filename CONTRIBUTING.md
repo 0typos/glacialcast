@@ -53,8 +53,9 @@ viewer work:
 scripts/verify-quality.sh full
 ```
 
-The full profile adds real native relay/publisher/viewer process orchestration,
-an end-to-end decrypting protocol test, and packaging. Parser changes also run:
+The full profile adds real native relay/publisher/viewer process orchestration
+with device-key exchange, decoding across a key rotation and revocation, and
+packaging. Parser changes also run:
 
 ```sh
 GLACIALCAST_FUZZ_SECONDS=30 scripts/verify-fuzz.sh
