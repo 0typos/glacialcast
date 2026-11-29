@@ -33,9 +33,21 @@ Connect the viewer:
 target/release/gcview relay.example:8899
 ```
 
-Select a stream and click **Pair**. Compare the three words and two digits shown
-by viewer and publisher through an independent channel. The viewer must answer
-yes, then the publisher lists and accepts the confirmed request:
+Give the viewer access by exchanging device keys. With SSH to the publisher's
+machine this is one line, run on the viewer:
+
+```sh
+gcview --trust "$(ssh desk gcpub allow "$(gcview --identity)")"
+```
+
+`gcpub allow` grants that viewer every stream the publisher sends (`--stream
+STREAM_UUID` narrows it) and prints the publisher's key. `gcview --trust` makes
+the viewer accept that publisher's streams. Both keys are public.
+
+Without such a channel, pair through the relay instead. Select a stream and
+click **Pair**. Compare the three words and two digits shown by viewer and
+publisher through an independent channel. The viewer must answer yes, then the
+publisher lists and accepts the confirmed request:
 
 ```sh
 target/release/gcpub --relay relay.example:8900 requests
@@ -44,10 +56,10 @@ target/release/gcpub --relay relay.example:8900 approve REQUEST_PREFIX
 target/release/gcpub --relay relay.example:8900 approve-all
 ```
 
-Approval is permanent for that viewer identity on the requested stream only.
-`gcpub revoke VIEWER_PREFIX --stream STREAM_UUID` removes that grant
-immediately; an active publisher rotates the group key and forces a new IDR
-before publishing more.
+A pairing approval is permanent for that viewer identity on the requested
+stream only. `gcpub revoke VIEWER` removes every grant a viewer holds, and
+`--stream STREAM_UUID` only that stream's. An active publisher then rotates the
+group key and forces a new IDR before publishing more.
 
 To watch paired streams in a browser instead of the window, run the viewer as a
 local gateway and open the address it prints. It shows live video and the cursor,
@@ -64,7 +76,9 @@ state refresh automatically; active tiles reconnect from their last decrypted
 sequence. A publisher identity learned from a valid signed approval is pinned
 to that stream and a later mismatch is hidden rather than silently accepted.
 Intentional publisher replacement requires
-`gcview RELAY --forget-publisher STREAM_UUID` followed by a new pairing.
+`gcview RELAY --forget-publisher STREAM_UUID` followed by a new pairing. A
+publisher trusted by device key is pinned again on the next refresh, so stop
+trusting it with `gcview --distrust PUBLISHER_KEY` instead.
 
 ## Configuration
 

@@ -92,7 +92,18 @@ impl KeyCache {
 #[command(version, about = "View GlacialCast streams from a native relay")]
 struct Args {
     /// Relay endpoint (`host[:port]`) or a `glacialcast://` invite.
-    relay: String,
+    #[arg(required_unless_present_any = ["identity", "trust", "distrust"])]
+    relay: Option<String>,
+    /// Print this viewer's device key, for `gcpub allow`, and exit.
+    #[arg(long, conflicts_with_all = ["relay", "trust", "distrust"])]
+    identity: bool,
+    /// Trust the publisher device key printed by `gcpub allow`, and exit. That publisher's
+    /// streams then play without pairing.
+    #[arg(long, value_name = "PUBLISHER_KEY", conflicts_with_all = ["relay", "distrust"])]
+    trust: Option<String>,
+    /// Stop trusting a publisher device key and forget the streams pinned to it, and exit.
+    #[arg(long, value_name = "PUBLISHER_KEY", conflicts_with = "relay")]
+    distrust: Option<String>,
     /// Private viewer state directory.
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -211,6 +222,13 @@ struct PairingState {
 struct VerifiedPublishersState {
     version: u16,
     publishers: Vec<(Uuid, IdentityPublic)>,
+}
+
+/// Publishers the operator trusted with `--trust`, in canonical key order.
+#[derive(Deserialize, Serialize)]
+struct TrustedPublishersState {
+    version: u16,
+    publishers: Vec<IdentityPublic>,
 }
 
 struct ViewerApp {
@@ -587,9 +605,35 @@ pub fn run() -> Result<()> {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .init();
-    let (endpoint, invite_pin) = parse_relay(&args.relay)?;
     let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
     std::fs::create_dir_all(&state_dir)?;
+    if args.identity {
+        let identity = load_or_create_identity(&state_dir.join("identity.key"))?;
+        println!(
+            "{}",
+            identity.public()?.to_device_key(CredentialRole::Viewer)?
+        );
+        return Ok(());
+    }
+    if let Some(key) = &args.trust {
+        let publisher = IdentityPublic::from_device_key(key, CredentialRole::Publisher)?;
+        trust_publisher(&state_dir, publisher)?;
+        let id: String = publisher
+            .id()?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        println!("trusted publisher {id}");
+        return Ok(());
+    }
+    if let Some(key) = &args.distrust {
+        let publisher = IdentityPublic::from_device_key(key, CredentialRole::Publisher)?;
+        distrust_publisher(&state_dir, publisher)?;
+        println!("no longer trusting that publisher; its stream pins are forgotten");
+        return Ok(());
+    }
+    let relay = args.relay.context("a relay endpoint is required")?;
+    let (endpoint, invite_pin) = parse_relay(&relay)?;
     let mut known = KnownRelays::open(state_dir.join("known-relays.bin"))?;
     if args.forget_relay {
         known.forget(&endpoint)?;
@@ -670,19 +714,12 @@ pub fn run() -> Result<()> {
     .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
-async fn headless_verify_stream(profile: &ConnectionProfile, stream_id: Uuid) -> Result<()> {
-    let mut catalog_socket = connect(profile).await?;
-    write_viewer(&mut catalog_socket, &ViewerMessage::Catalog).await?;
-    let catalog = match read_viewer(&mut catalog_socket).await? {
-        RelayViewerMessage::Catalog(catalog) => catalog,
-        RelayViewerMessage::Error(error) => anyhow::bail!("catalog rejected: {}", error.detail),
-        _ => anyhow::bail!("unexpected catalog response"),
-    };
-    let publisher = catalog
-        .iter()
-        .find(|entry| entry.descriptor.body.stream_id == stream_id)
-        .map(|entry| entry.descriptor.body.publisher)
-        .context("requested verification stream is not in the catalog")?;
+/// Requests pairing for one stream and waits for the publisher's automatic approval.
+async fn pair_under_publisher_policy(
+    profile: &ConnectionProfile,
+    stream_id: Uuid,
+    publisher: IdentityPublic,
+) -> Result<()> {
     let request = begin_pairing(profile, stream_id, publisher).await?;
     let request_id = request.id()?;
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -720,6 +757,26 @@ async fn headless_verify_stream(profile: &ConnectionProfile, stream_id: Uuid) ->
     })
     .await
     .context("timed out waiting for automatic publisher approval")??;
+    Ok(())
+}
+
+async fn headless_verify_stream(profile: &ConnectionProfile, stream_id: Uuid) -> Result<()> {
+    let mut catalog_socket = connect(profile).await?;
+    write_viewer(&mut catalog_socket, &ViewerMessage::Catalog).await?;
+    let catalog = match read_viewer(&mut catalog_socket).await? {
+        RelayViewerMessage::Catalog(catalog) => catalog,
+        RelayViewerMessage::Error(error) => anyhow::bail!("catalog rejected: {}", error.detail),
+        _ => anyhow::bail!("unexpected catalog response"),
+    };
+    let publisher = catalog
+        .iter()
+        .find(|entry| entry.descriptor.body.stream_id == stream_id)
+        .map(|entry| entry.descriptor.body.publisher)
+        .context("requested verification stream is not in the catalog")?;
+    // A stream from a publisher trusted with `--trust` is already pinned and needs no pairing.
+    if !pin_trusted_streams(profile, &catalog)?.contains_key(&stream_id) {
+        pair_under_publisher_policy(profile, stream_id, publisher).await?;
+    }
 
     let keys = Arc::new(Mutex::new(KeyCache::default()));
     let (events, mut received) = mpsc::unbounded_channel();
@@ -1080,6 +1137,133 @@ fn remember_verified_publisher(
     Ok(())
 }
 
+/// Canonical order of trusted publishers in their state file.
+fn publisher_order(publisher: &IdentityPublic) -> ([u8; 32], [u8; 32]) {
+    (publisher.signing_key, publisher.kem_key)
+}
+
+/// Loads the publishers trusted with `--trust`; none when the file does not exist.
+fn trusted_publishers(state_dir: &Path) -> Result<Vec<IdentityPublic>> {
+    let _lock = lock_private(
+        &state_dir.join(".trusted-publishers.lock"),
+        PrivateLockMode::Shared,
+    )?;
+    load_trusted_publishers_unlocked(&state_dir.join("trusted-publishers.bin"))
+}
+
+fn load_trusted_publishers_unlocked(path: &Path) -> Result<Vec<IdentityPublic>> {
+    let bytes = match read_private(path, MAX_VERIFIED_PUBLISHERS_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let (state, remainder) = postcard::take_from_bytes::<TrustedPublishersState>(&bytes)?;
+    if !remainder.is_empty()
+        || state.version != VERIFIED_PUBLISHERS_VERSION
+        || state.publishers.len() > 65_536
+        || postcard::to_stdvec(&state)? != bytes
+        || !state
+            .publishers
+            .windows(2)
+            .all(|pair| publisher_order(&pair[0]) < publisher_order(&pair[1]))
+    {
+        anyhow::bail!("trusted publisher state is invalid or non-canonical");
+    }
+    for publisher in &state.publishers {
+        publisher.validate()?;
+    }
+    Ok(state.publishers)
+}
+
+/// Records that the operator trusts `publisher`: every stream it sends is pinned to it on
+/// first sight, with no pairing.
+fn trust_publisher(state_dir: &Path, publisher: IdentityPublic) -> Result<()> {
+    let _lock = lock_private(
+        &state_dir.join(".trusted-publishers.lock"),
+        PrivateLockMode::Exclusive,
+    )?;
+    let path = state_dir.join("trusted-publishers.bin");
+    let mut publishers = load_trusted_publishers_unlocked(&path)?;
+    if !publishers.contains(&publisher) {
+        publishers.push(publisher);
+        publishers.sort_by_key(publisher_order);
+    }
+    let encoded = postcard::to_stdvec(&TrustedPublishersState {
+        version: VERIFIED_PUBLISHERS_VERSION,
+        publishers,
+    })?;
+    replace_private(&path, &encoded, MAX_VERIFIED_PUBLISHERS_BYTES)?;
+    Ok(())
+}
+
+/// Pins every catalog stream that a trusted publisher signed and that has no pin yet, and
+/// returns the pins including the new ones.
+///
+/// A stream already pinned to another identity keeps that pin; the caller hides it.
+fn pin_trusted_streams(
+    profile: &ConnectionProfile,
+    catalog: &[CatalogEntry],
+) -> Result<HashMap<Uuid, IdentityPublic>> {
+    let mut verified = verified_publishers(profile)?;
+    let trusted = trusted_publishers(&profile.state_dir)?;
+    for entry in catalog {
+        let stream = &entry.descriptor.body;
+        if verified.contains_key(&stream.stream_id)
+            || !trusted.contains(&stream.publisher)
+            || entry.descriptor.verify().is_err()
+        {
+            continue;
+        }
+        // One stream that cannot be pinned stays unplayable; the catalog still refreshes.
+        match remember_verified_publisher(profile, stream.stream_id, stream.publisher) {
+            Ok(()) => {
+                verified.insert(stream.stream_id, stream.publisher);
+            }
+            Err(error) => tracing::warn!(
+                stream_id = %stream.stream_id,
+                ?error,
+                "could not pin a trusted publisher's stream"
+            ),
+        }
+    }
+    Ok(verified)
+}
+
+/// Stops trusting `publisher` and forgets every stream pinned to it, so none of its streams
+/// plays again until it is trusted or paired anew.
+fn distrust_publisher(state_dir: &Path, publisher: IdentityPublic) -> Result<()> {
+    {
+        let _lock = lock_private(
+            &state_dir.join(".trusted-publishers.lock"),
+            PrivateLockMode::Exclusive,
+        )?;
+        let path = state_dir.join("trusted-publishers.bin");
+        let mut publishers = load_trusted_publishers_unlocked(&path)?;
+        publishers.retain(|trusted| *trusted != publisher);
+        let encoded = postcard::to_stdvec(&TrustedPublishersState {
+            version: VERIFIED_PUBLISHERS_VERSION,
+            publishers,
+        })?;
+        replace_private(&path, &encoded, MAX_VERIFIED_PUBLISHERS_BYTES)?;
+    }
+    let _lock = lock_private(
+        &state_dir.join(".verified-publishers.lock"),
+        PrivateLockMode::Exclusive,
+    )?;
+    let path = state_dir.join("verified-publishers.bin");
+    let mut entries: Vec<_> = load_verified_publishers_unlocked(&path)?
+        .into_iter()
+        .filter(|(_, pinned)| *pinned != publisher)
+        .collect();
+    entries.sort_by_key(|(stream_id, _)| *stream_id);
+    let encoded = postcard::to_stdvec(&VerifiedPublishersState {
+        version: VERIFIED_PUBLISHERS_VERSION,
+        publishers: entries,
+    })?;
+    replace_private(&path, &encoded, MAX_VERIFIED_PUBLISHERS_BYTES)?;
+    Ok(())
+}
+
 fn forget_verified_publisher(profile: &ConnectionProfile, stream_id: Uuid) -> Result<()> {
     let _lock = lock_private(
         &profile.state_dir.join(".verified-publishers.lock"),
@@ -1225,7 +1409,7 @@ async fn refresh(
         RelayViewerMessage::Error(error) => anyhow::bail!("catalog rejected: {}", error.detail),
         _ => anyhow::bail!("unexpected catalog response"),
     };
-    let verified = verified_publishers(profile)?;
+    let verified = pin_trusted_streams(profile, &catalog)?;
     let mut hidden_mismatches = 0usize;
     catalog.retain(|entry| {
         let stream_id = entry.descriptor.body.stream_id;
@@ -1619,6 +1803,87 @@ mod tests {
         let (_, pin) = parse_relay(&format!("glacialcast://relay.example:99?key={key}")).unwrap();
         assert_eq!(pin, Some([7; 32]));
         assert!(parse_relay("bad host").is_err());
+    }
+
+    fn catalog_entry(publisher: &IdentitySecret, stream: u128) -> CatalogEntry {
+        let descriptor = glacialcast_protocol::native::StreamDescriptor::new(
+            publisher,
+            Uuid::from_u128(stream),
+            "Desk".into(),
+            "test".into(),
+            true,
+            1,
+        )
+        .unwrap();
+        CatalogEntry {
+            descriptor,
+            publisher_online: true,
+            retained: None,
+        }
+    }
+
+    #[test]
+    fn trusted_publisher_streams_are_pinned_without_pairing_and_others_are_not() {
+        let root = std::env::temp_dir().join(format!("gcview-trusted-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let profile = test_profile(root.clone());
+        let (trusted, stranger) = (IdentitySecret::generate(), IdentitySecret::generate());
+        trust_publisher(&root, trusted.public().unwrap()).unwrap();
+        trust_publisher(&root, trusted.public().unwrap()).unwrap();
+        let mut forged = catalog_entry(&trusted, 3);
+        forged.descriptor.body.name = "Renamed by the relay".into();
+        let catalog = [
+            catalog_entry(&trusted, 1),
+            catalog_entry(&stranger, 2),
+            forged,
+        ];
+        let pins = pin_trusted_streams(&profile, &catalog).unwrap();
+        assert_eq!(
+            pins.keys().copied().collect::<Vec<_>>(),
+            [Uuid::from_u128(1)],
+            "only a stream signed by a trusted publisher is pinned"
+        );
+        assert_eq!(verified_publishers(&profile).unwrap().len(), 1);
+        assert_eq!(trusted_publishers(&root).unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn distrusted_publisher_loses_its_pins_and_is_not_pinned_again() {
+        let root = std::env::temp_dir().join(format!("gcview-trusted-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let profile = test_profile(root.clone());
+        let (dropped, kept) = (IdentitySecret::generate(), IdentitySecret::generate());
+        trust_publisher(&root, dropped.public().unwrap()).unwrap();
+        trust_publisher(&root, kept.public().unwrap()).unwrap();
+        let catalog = [catalog_entry(&dropped, 1), catalog_entry(&kept, 2)];
+        assert_eq!(pin_trusted_streams(&profile, &catalog).unwrap().len(), 2);
+        distrust_publisher(&root, dropped.public().unwrap()).unwrap();
+        let pins = pin_trusted_streams(&profile, &catalog).unwrap();
+        assert_eq!(
+            pins.keys().copied().collect::<Vec<_>>(),
+            [Uuid::from_u128(2)],
+            "a distrusted publisher's streams must stop being accepted"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trusting_a_publisher_does_not_replace_an_existing_stream_pin() {
+        let root = std::env::temp_dir().join(format!("gcview-trusted-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let profile = test_profile(root.clone());
+        let (pinned, later) = (IdentitySecret::generate(), IdentitySecret::generate());
+        let stream = Uuid::from_u128(1);
+        remember_verified_publisher(&profile, stream, pinned.public().unwrap()).unwrap();
+        trust_publisher(&root, later.public().unwrap()).unwrap();
+        let pins = pin_trusted_streams(&profile, &[catalog_entry(&later, 1)]).unwrap();
+        assert_eq!(
+            pins[&stream],
+            pinned.public().unwrap(),
+            "a stream that changes publisher stays pinned to the first one"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

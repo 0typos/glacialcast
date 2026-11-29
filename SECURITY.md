@@ -44,8 +44,9 @@ The following properties are in scope:
   persistent identities and fresh material into a short authentication string
   compared through an independent channel. Both endpoints must confirm it and
   neither offers a skip action.
-- **A relay cannot forge a publisher.** Viewers pin the publisher identity and
-  verify signed descriptors, objects, pairing decisions, and key envelopes.
+- **A relay cannot forge a publisher.** Viewers pin the publisher identity,
+  from a pairing decision or from a device key the operator trusted, and verify
+  signed descriptors, objects, pairing decisions, and key envelopes.
 - **Relay admission fails closed in signed mode.** Native credentials bind the
   authenticated Noise client key, role, validity period, application keys, and
   issuer. Missing, expired, revoked, wrongly signed, or wrong-role credentials
@@ -101,6 +102,11 @@ These are design limits rather than vulnerabilities:
   including other local users. It refuses non-loopback addresses and requests
   for another `Host`, and it has no browser authentication. A reverse proxy
   or port forward that exposes the listener removes that protection.
+- **Exchanged device keys are trusted as given.** `gcpub allow` grants whatever
+  viewer key the operator supplies, and `gcview --trust` accepts whatever
+  publisher key it is given, so the channel that carries them (SSH, for
+  example) must be one the operator trusts. The keys are public; an observer
+  learns nothing secret, but a key substituted in transit would be authorised.
 - **Viewer identity is per device.** Copying private identity state copies the
   device's authority. Automated identity synchronization and encrypted backup
   are not part of 1.0.

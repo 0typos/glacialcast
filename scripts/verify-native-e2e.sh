@@ -16,6 +16,33 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A second viewer gets access through exchanged device keys alone, and loses it when revoked.
+verify_keyed_viewer() {
+  local stream_id="$1" state="${work_dir}/keyed-viewer" viewer_key publisher_key viewers
+  local publisher_state="${work_dir}/publisher-state"
+  viewer_key="$(target/debug/gcview --state-dir "${state}" --identity)" || return 1
+  publisher_key="$(XDG_STATE_HOME="${publisher_state}" target/debug/gcpub allow "${viewer_key}" \
+    2>>"${work_dir}/publisher.log")" || return 1
+  target/debug/gcview --state-dir "${state}" --trust "${publisher_key}" >/dev/null || return 1
+  target/debug/gcview "127.0.0.1:${viewer_port}" --state-dir "${state}" \
+    --verify-stream "${stream_id}" >"${work_dir}/keyed-verified" 2>>"${work_dir}/viewer.log" \
+    || return 1
+  grep -q $'verified\t' "${work_dir}/keyed-verified" || return 1
+  # It never paired: the only grants are the first viewer's stream and this every-stream one.
+  viewers="$(XDG_STATE_HOME="${publisher_state}" target/debug/gcpub viewers)" || return 1
+  [[ "$(grep -c '^approved every-stream ' <<<"${viewers}")" == 1 ]] || return 1
+  [[ "$(grep -c '^approved ' <<<"${viewers}")" == 2 ]] || return 1
+  XDG_STATE_HOME="${publisher_state}" target/debug/gcpub revoke "${viewer_key}" \
+    >/dev/null 2>>"${work_dir}/publisher.log" || return 1
+  # The publisher rotates its group key on the next frame; later groups must stay sealed.
+  sleep 2
+  if target/debug/gcview "127.0.0.1:${viewer_port}" --state-dir "${state}" \
+    --verify-stream "${stream_id}" >/dev/null 2>>"${work_dir}/viewer.log"; then
+    echo "a revoked viewer still decoded the stream" >&2
+    return 1
+  fi
+}
+
 read -r publisher_port viewer_port < <(python3 - <<'PY'
 import socket
 sockets = []
@@ -79,7 +106,12 @@ for _ in $(seq 1 200); do
       grep -q $'verified\t' "${work_dir}/verified"
       grep -q 'rotated-group=' "${work_dir}/verified"
       echo "PASS: real publisher, relay, and viewer paired per stream, decrypted, decoded, and survived key rotation"
-      exit 0
+      if verify_keyed_viewer "${stream_id}"; then
+        echo "PASS: a viewer allowed by device key decoded without pairing and lost access when revoked"
+        exit 0
+      fi
+      echo "device-key viewer check failed" >&2
+      break
     fi
     break
   fi

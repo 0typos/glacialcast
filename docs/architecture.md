@@ -38,8 +38,8 @@ protects the two network hops; it is not the stream's end-to-end boundary.
 Each publisher and each viewer device owns a persistent identity with separate
 Ed25519 signing and X25519 key-encapsulation keys. A publisher signs descriptors,
 encrypted objects, pairing decisions, and viewer-specific key envelopes. A
-viewer pins the publisher identity when pairing and verifies those signatures
-itself. Relay validation is only an early corruption check.
+viewer pins the publisher identity when pairing, or when the operator trusts
+that publisher's device key, and verifies those signatures itself. Relay validation is only an early corruption check.
 
 ```text
 publisher                    untrusted relay                     viewer
@@ -86,6 +86,23 @@ implicit trust inheritance. `open` still encrypts every stream, but the relay
 can request a key as a viewer, so the mode deliberately gives up confidentiality
 from a malicious relay.
 
+## Device-key exchange
+
+An operator with a trusted channel to both machines, such as SSH, needs no
+pairing protocol. `gcview --identity` prints the viewer's public identity as a
+one-line device key. `gcpub allow KEY` records a grant for it, by default for
+every stream that publisher sends, and prints the publisher's device key.
+`gcview --trust KEY` records that publisher as trusted, and the viewer then pins
+each stream that publisher signed when it first appears in the catalog. Both
+keys are public; the relay takes no part and nothing secret is in transit. A
+key's prefix names its role, so a publisher key cannot be allowed as a viewer.
+Allowing a device again lifts its earlier revocations. `gcpub revoke KEY`
+removes every grant the device holds and also blocks later pairing requests from
+it; a grant for every stream cannot be narrowed by revoking one stream.
+`gcview --distrust KEY` stops trusting a publisher and forgets its stream pins.
+A trusted publisher can claim any stream identifier the viewer has not already
+pinned to someone else.
+
 ## Manual pairing
 
 The viewer sends a signed, expiring request bound to the intended publisher,
@@ -101,7 +118,8 @@ each ask a yes/no question after the people compare the strings through an
 independent channel. Neither application offers a skip action. Only two valid,
 signed confirmations for the same transcript make the approval durable.
 
-An approved viewer grant is per device and per stream, and is permanent across
+A viewer grant from pairing is per device and per stream; one from
+`gcpub allow` covers every stream unless it names one. Both are permanent across
 IP and relay changes. IP and the viewer-chosen device name are displayed as
 context but are not identity. A revoked viewer/stream grant remains on a deny
 list, preventing an old queued request or certificate from silently restoring
@@ -208,8 +226,9 @@ request whose `Host` is not that listener. It serves live video for streams the
 viewer has already paired, draws the cursor over each, and shows its
 capture-to-display delay; history and pairing remain in the window.
 
-After a signed publisher approval, the viewer durably pins that publisher
-identity to the exact stream. A catalog entry that later presents the same
+After a signed publisher approval, or on first sight of a stream signed by a
+publisher the operator trusted, the viewer durably pins that publisher identity
+to the exact stream. A catalog entry that later presents the same
 stream under another identity is hidden; relay TOFU and catalog metadata cannot
 silently replace the publisher-to-viewer trust decision.
 
