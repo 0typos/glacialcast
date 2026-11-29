@@ -13,8 +13,12 @@ the new `relay.toml`, and verify both listeners. Version 1 DASH history is moved
 to an incompatible quarantine location rather than migrated or deleted.
 
 Then deploy publisher and viewer devices together. Each protocol version is a
-clean break from the one before, and mixed-protocol operation is unsupported. Back up device
-identities and approval state as secrets. Never transfer an offline CA private
+clean break from the one before, and mixed-protocol operation is unsupported.
+A publisher upgraded from a version that paired through the relay refuses to
+start until its earlier approval state is moved aside: delete the state
+directory's `config.toml`, move `publisher-state.bin` away, and grant each
+viewer again with `gcpub allow VIEWER_KEY`. Back up device identities and
+approval state as secrets. Never transfer an offline CA private
 key to a relay.
 
 For rollback, stop every current process before restoring a complete, matching

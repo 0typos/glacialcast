@@ -58,7 +58,7 @@ than being silently ignored.
 | 0.5 / v7 | Browser DASH/CENC format, publisher viewer-key salt, portable `GCO1` objects, and Noise NK publisher ingest. |
 | 0.6 / v8 | Native `gcpub`/`gcrelay`/`gcview`; Noise XX relay transports; persistent device identities; native credentials; verified pairing; publisher-signed AEAD stream format v2; HPKE viewer envelopes; H.264 Annex-B payloads. Browser and portable formats are removed. |
 | 1.0 / v9 | Production native release. Pairing requests, publisher decisions, durable approvals, and revocations are bound to one exact stream; running publishers apply and reload automatic approval policy. |
-| unreleased / v10 | The session hello proves possession of the identity it names. Relays gain allowlist admission by device key. Viewers can be authorized by exchanged device keys without pairing. |
+| unreleased / v10 | The session hello proves possession of the identity it names. Relays gain allowlist admission by device key. Viewers are authorized only by exchanged device keys; publisher approval policies and the pairing commands are removed, and earlier publisher approval state is refused. |
 
 Versions 9 and 10 are each a clean break. Earlier peers are rejected before
 normal traffic.

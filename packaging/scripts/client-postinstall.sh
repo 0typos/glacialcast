@@ -18,7 +18,8 @@ As the user whose screen is to be published, not as root:
      without it, the publisher uses trust on first use and pins that key.
   2. systemctl --user enable --now gcpub
 
-View with `gcview HOST:8899`, then approve the verified request with
-`gcpub requests` and `gcpub approve REQUEST_PREFIX`.
+Give a viewer access by exchanging device keys, from the viewer's machine:
+  gcview --trust "$(ssh THIS_HOST gcpub allow "$(gcview --identity)")"
+then view with `gcview HOST:8899`.
 NOTE
 fi

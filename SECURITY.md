@@ -38,15 +38,14 @@ The following properties are in scope:
 - **A relay cannot read a protected stream.** Codec configuration, video, and
   cursor data remain encrypted under content keys the relay never receives.
 - **Encryption cannot be stripped.** There is no plaintext stream format. A
-  paired viewer rejects missing or invalid signatures, envelopes, AEAD tags,
+  viewer rejects missing or invalid signatures, envelopes, AEAD tags,
   versions, identity bindings, and publisher pins.
-- **A relay cannot silently substitute a viewer.** Manual pairing binds both
-  persistent identities and fresh material into a short authentication string
-  compared through an independent channel. Both endpoints must confirm it and
-  neither offers a skip action.
-- **A relay cannot forge a publisher.** Viewers pin the publisher identity,
-  from a pairing decision or from a device key the operator trusted, and verify
-  signed descriptors, objects, pairing decisions, and key envelopes.
+- **A relay cannot substitute a viewer.** A publisher seals content keys only
+  to the viewer device keys its operator allowed; the relay takes no part in
+  that exchange.
+- **A relay cannot forge a publisher.** Viewers pin the publisher identity from
+  a device key the operator trusted, and verify signed descriptors, objects,
+  and key envelopes.
 - **A client cannot name an identity it does not hold.** The session hello is
   signed by the named identity over the role and both Noise static keys.
 - **Allowlist admission fails closed.** Only listed device keys are admitted,
@@ -76,13 +75,9 @@ bounded fuzz targets exist for those boundaries.
 
 These are design limits rather than vulnerabilities:
 
-- **Open publisher approval is public.** `approval = "open"` automatically
-  grants every requester a viewer envelope. Data remains encrypted on the wire,
-  but the relay itself may request access, so this policy does not protect
-  plaintext from a malicious relay.
 - **Public relay admission exposes metadata.** `access.mode = "public"` lets
-  anyone enumerate the catalog and request pairing. Publisher viewer approval
-  still controls content keys.
+  anyone enumerate the catalog and publish streams of their own. Content keys
+  still go only to viewers a publisher allowed.
 - **Already delivered keys cannot be recalled.** Revocation prevents access to
   later key groups. It cannot erase plaintext, ciphertext, screenshots, or
   historical keys a viewer already obtained.
@@ -96,10 +91,6 @@ These are design limits rather than vulnerabilities:
 - **TOFU does not authenticate an unseen relay out of band.** Manual first
   contact trusts the first Noise key. An invitation or explicit key pin avoids
   that first-contact assumption. Later key changes fail closed.
-- **A configured trust authority is trusted.** A viewer-approval CA can enroll
-  viewers without the manual comparison. Compromise or misuse of that CA is
-  equivalent to approving those identities. CA private keys should remain on
-  an offline administration host.
 - **Publisher or viewer host compromise is terminal.** An attacker able to read
   the private `0600` state in either desktop session can access the same screen,
   keys, or decoded content as the application.

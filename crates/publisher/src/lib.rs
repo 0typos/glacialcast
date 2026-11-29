@@ -372,6 +372,9 @@ pub fn run() -> Result<()> {
         PrivateLockMode::TryExclusive,
     )
     .context("another gcpub process already owns this publisher state directory")?;
+    // Viewer grants that cannot be read would otherwise surface as an endless reconnect in the
+    // daemon's log; fail here, in the caller's terminal, with what to do about it.
+    native_admin::check_grants(&client_state_dir())?;
     if detach {
         print_sharing_summary(&identity, &daemon_socket, &log_file, false);
     }
@@ -414,7 +417,7 @@ fn print_sharing_summary(
     _unencrypted: bool,
 ) {
     println!("GlacialCast publisher \"{}\"", identity.display_name);
-    println!("  viewer access  identity pairing (no shared passphrase)");
+    println!("  viewer access  device keys (`gcpub allow VIEWER_KEY`)");
     if let Some(path) = &identity.config_path {
         println!("  config       {}", path.display());
     }
@@ -422,9 +425,9 @@ fn print_sharing_summary(
     println!("  control      {}", daemon_socket.display());
     println!();
     println!(
-        "Streams are end-to-end encrypted. Run `gcpub requests`, compare the displayed\n\
-         authentication string with the viewer, then approve it; the relay never receives\n\
-         a content key. `gcpub approve-all` accepts every currently confirmed request."
+        "Streams are end-to-end encrypted; the relay never receives a content key.\n\
+         Give a viewer access from its own machine with:\n\
+         \x20 gcview --trust \"$(ssh THIS_HOST gcpub allow \"$(gcview --identity)\")\""
     );
 }
 

@@ -7,7 +7,7 @@ ships three native Linux programs:
 
 - `gcpub` captures and publishes screens and authorizes viewer devices;
 - `gcrelay` stores and forwards opaque encrypted streams;
-- `gcview` discovers, pairs with, and displays one or more streams.
+- `gcview` discovers and displays one or more streams.
 
 The first native release is video-only and view-only. It targets Wayland first,
 supports X11 viewing where the host stack permits it, and carries H.264 Annex-B
@@ -26,7 +26,7 @@ viewer can seek through retained history and return to live playback.
 The relay is an untrusted store-and-forward peer. It may be malicious: it can
 observe metadata, delay, drop, replay, reorder, or invent relay messages. It
 must not be able to decrypt screen or cursor content, forge publisher content,
-substitute a viewer during a verified pairing, or strip encryption. Availability
+substitute a viewer or a publisher, or strip encryption. Availability
 against a malicious relay is not promised.
 
 Publisher-to-relay and viewer-to-relay connections use Noise XX. Clients learn
@@ -37,15 +37,16 @@ protects the two network hops; it is not the stream's end-to-end boundary.
 
 Each publisher and each viewer device owns a persistent identity with separate
 Ed25519 signing and X25519 key-encapsulation keys. A publisher signs descriptors,
-encrypted objects, pairing decisions, and viewer-specific key envelopes. A
-viewer pins the publisher identity when pairing, or when the operator trusts
-that publisher's device key, and verifies those signatures itself. Relay validation is only an early corruption check.
+encrypted objects, and viewer-specific key envelopes. A viewer pins the
+publisher identity when the operator trusts that publisher's device key, and
+verifies those signatures itself. Relay validation is only an early corruption
+check.
 
 ```text
 publisher                    untrusted relay                     viewer
     |<-------- Noise XX ---------->|<---------- Noise XX ---------->|
     |                                                                |
-    |<--- signed pairing transcript / verified short auth string --->|
+    |<---- device keys exchanged out of band, never via the relay --->|
     |                                                                |
     |---- signed AEAD ciphertext + viewer-specific HPKE envelopes --->|
     |                                                                |
@@ -82,57 +83,26 @@ cannot continue receiving data. Invalid replacements preserve the last valid
 list. The relay has only CA public material; CA private keys are managed
 offline with explicit `gcrelay` PKI commands.
 
-A publisher independently chooses one viewer policy:
-
-- `required`: manual pairing with a two-sided authentication-string check;
-- `trusted_ca`: automatically approve viewer identities signed by one of the
-  publisher's explicitly configured viewer-approval CAs;
-- `open`: approve every requesting identity.
-
-Relay-access and viewer-approval CAs are distinct trust domains. Configuring
-the same external CA for both is an explicit operator decision, never an
-implicit trust inheritance. `open` still encrypts every stream, but the relay
-can request a key as a viewer, so the mode deliberately gives up confidentiality
-from a malicious relay.
+A publisher approves viewers by device key only. There is no approval policy
+and no pairing through the relay.
 
 ## Device-key exchange
 
-An operator with a trusted channel to both machines, such as SSH, needs no
-pairing protocol. `gcview --identity` prints the viewer's public identity as a
+An operator with a trusted channel to both machines, such as SSH, exchanges two
+public keys. `gcview --identity` prints the viewer's public identity as a
 one-line device key. `gcpub allow KEY` records a grant for it, by default for
 every stream that publisher sends, and prints the publisher's device key.
 `gcview --trust KEY` records that publisher as trusted, and the viewer then pins
-each stream that publisher signed when it first appears in the catalog. Both
-keys are public; the relay takes no part and nothing secret is in transit. A
-key's prefix names its role, so a publisher key cannot be allowed as a viewer.
-Allowing a device again lifts its earlier revocations. `gcpub revoke KEY`
-removes every grant the device holds and also blocks later pairing requests from
-it; a grant for every stream cannot be narrowed by revoking one stream.
+each stream that publisher signed when it first appears in the catalog. The
+relay takes no part and nothing secret is in transit. A key's prefix names its
+role, so a publisher key cannot be allowed as a viewer.
+
+A grant is per device, covers every stream unless it names one, and is permanent
+across IP and relay changes. `gcpub revoke KEY` removes every grant the device
+holds; a grant for every stream cannot be narrowed by revoking one stream.
 `gcview --distrust KEY` stops trusting a publisher and forgets its stream pins.
 A trusted publisher can claim any stream identifier the viewer has not already
 pinned to someone else.
-
-## Manual pairing
-
-The viewer sends a signed, expiring request bound to the intended publisher,
-one exact stream, its device identity, a fresh nonce, and the protocol version.
-The relay queues bounded requests while the publisher is offline. The
-publisher replies with a signed offer containing its identity and fresh
-handshake material.
-
-Both peers derive a transcript hash from the request, offer, both persistent
-identities, the relay context, and a domain separator. They independently turn
-that hash into the same short authentication string. The viewer and publisher
-each ask a yes/no question after the people compare the strings through an
-independent channel. Neither application offers a skip action. Only two valid,
-signed confirmations for the same transcript make the approval durable.
-
-A viewer grant from pairing is per device and per stream; one from
-`gcpub allow` covers every stream unless it names one. Both are permanent across
-IP and relay changes. IP and the viewer-chosen device name are displayed as
-context but are not identity. A revoked viewer/stream grant remains on a deny
-list, preventing an old queued request or certificate from silently restoring
-that access while leaving other stream grants untouched.
 
 ## Stream encryption and authenticity
 
@@ -147,7 +117,7 @@ stream, epoch and key-group identities, sequence, timing, kind, random-access
 state, codec identifier where applicable, ciphertext length and hash, and a
 nonce. The publisher signs the canonical header and ciphertext hash. Nonce
 uniqueness is an explicit protocol invariant. There is no plaintext stream
-variant and a paired viewer never accepts a downgrade.
+variant and a viewer never accepts a downgrade.
 
 For every approved viewer, the publisher seals the group's content key into an
 RFC 9180 HPKE envelope. The signed envelope binds publisher, recipient, stream,
@@ -219,7 +189,7 @@ four concurrent streams, supports the six-tile layout, and imposes no protocol
 stream-count limit. Any tile can become fullscreen. Keyboard controls select a
 visible tile, enter/leave fullscreen, and move to the next or previous active
 stream. Retained playback has a timeline and an explicit return-to-live action.
-Catalog and pairing inboxes refresh periodically. A disconnected subscription
+The catalog and key inbox refresh periodically. A disconnected subscription
 reconnects with bounded backoff from its last decrypted sequence, while both
 ciphertext awaiting a key and the in-memory group-key cache have hard limits.
 
@@ -231,13 +201,12 @@ relay sees neither the page nor plaintext. A browser that joins receives each
 stream's newest keyframe group and then live objects; one that falls a full
 queue behind is disconnected and rejoins at the newest group. The gateway does
 not authenticate browsers, so it binds loopback addresses only and refuses a
-request whose `Host` is not that listener. It serves live video for streams the
-viewer has already paired, draws the cursor over each, and shows its
-capture-to-display delay; history and pairing remain in the window.
+request whose `Host` is not that listener. It serves live video for the streams
+of publishers the viewer trusts, draws the cursor over each, and shows its
+capture-to-display delay; history remains in the window.
 
-After a signed publisher approval, or on first sight of a stream signed by a
-publisher the operator trusted, the viewer durably pins that publisher identity
-to the exact stream. A catalog entry that later presents the same
+On first sight of a stream signed by a publisher the operator trusted, the
+viewer durably pins that publisher identity to the exact stream. A catalog entry that later presents the same
 stream under another identity is hidden; relay TOFU and catalog metadata cannot
 silently replace the publisher-to-viewer trust decision.
 
@@ -267,9 +236,8 @@ Secret identity, approval, revocation, and retained-key state uses private
 regular files with mode `0600`, `O_NOFOLLOW`, bounded reads, atomic replacement,
 and directory fsync. Stable private advisory-lock files serialize publisher
 state transactions; only one publishing process may own a state directory.
-Multi-monitor key history is merged per stream, and pairing offers, decisions,
-and retained-key authorizations are persisted in idempotent outboxes before
-network delivery. Relay known-host records use the same discipline. Encrypted
+Multi-monitor key history is merged per stream, and retained-key
+authorizations are persisted in an idempotent outbox before network delivery. Relay known-host records use the same discipline. Encrypted
 state export/import is deferred.
 
 The relay necessarily learns publisher and stream existence, display names,

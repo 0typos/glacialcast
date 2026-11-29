@@ -246,7 +246,7 @@ pub(super) async fn serve(profile: ConnectionProfile, address: SocketAddr) -> Re
     let gateway = Arc::new(Gateway::new(local));
     let (events, received) = mpsc::unbounded_channel();
     let (commands, command_queue) = mpsc::unbounded_channel();
-    println!("serving paired streams at http://{local}/");
+    println!("serving trusted publishers' streams at http://{local}/");
     tokio::select! {
         served = axum::serve(listener, router(gateway.clone())) => served.context("browser gateway listener failed"),
         () = command_worker(profile.clone(), events, command_queue) => Ok(()),
@@ -286,7 +286,7 @@ async fn page() -> Html<&'static str> {
     Html(PAGE)
 }
 
-/// Streams records for every paired stream over one response: the replay, then live.
+/// Streams records for every trusted stream over one response: the replay, then live.
 async fn live(State(gateway): State<Arc<Gateway>>) -> Response {
     if gateway.live.receiver_count() >= MAX_BROWSERS {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -350,7 +350,7 @@ async fn forward_streams(
 }
 
 /// Subscribes to each newly listed stream whose publisher this viewer has verified, and
-/// publishes its name. An unpaired stream has no key to decrypt with and is left out.
+/// publishes its name. A stream from any other publisher is left out.
 fn follow_catalog(
     profile: &ConnectionProfile,
     gateway: &Gateway,

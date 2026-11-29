@@ -47,7 +47,6 @@ cp -a deploy/. "${bundle_root}/deploy/"
 cp -a docs/. "${bundle_root}/docs/"
 cp -a \
   packaging/client.toml.example \
-  packaging/publisher.toml.example \
   packaging/server.toml.example \
   "${bundle_root}/packaging/"
 cp -a LICENSE README.md SECURITY.md "${bundle_root}/"

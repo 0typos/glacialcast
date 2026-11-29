@@ -16,7 +16,6 @@ use glacialcast_protocol::{
     native::{
         CodecId, ContentKey, H264EpochPayload, LiveSequenceGuard, NativeObject, NativeObjectKind,
     },
-    pairing::{PairOffer, PairRequest, ViewerConfirmation, authentication_string},
     private_state::{PrivateLockMode, lock_private, read_private, replace_private},
     trust::KnownRelays,
     wire::{CatalogEntry, RelayViewerMessage, SessionHello, SubscriptionStart, ViewerMessage},
@@ -36,15 +35,12 @@ use uuid::Uuid;
 
 const DEFAULT_VIEWER_PORT: u16 = 8899;
 const MAX_CREDENTIAL_FILE: usize = 64 * 1024;
-const PAIRING_STATE_VERSION: u16 = 1;
-const MAX_PAIRING_STATE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PENDING_OBJECTS: usize = 256;
 const MAX_PENDING_CIPHERTEXT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CACHED_KEYS: usize = 8_192;
 const VERIFIED_PUBLISHERS_VERSION: u16 = 1;
 const MAX_VERIFIED_PUBLISHERS_BYTES: usize = 4 * 1024 * 1024;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(15);
-type PendingPairings = HashMap<[u8; 32], (PairRequest, Option<PairOffer>)>;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct GroupKey {
@@ -97,8 +93,8 @@ struct Args {
     /// Print this viewer's device key, for `gcpub allow`, and exit.
     #[arg(long, conflicts_with_all = ["relay", "trust", "distrust"])]
     identity: bool,
-    /// Trust the publisher device key printed by `gcpub allow`, and exit. That publisher's
-    /// streams then play without pairing.
+    /// Trust the publisher device key printed by `gcpub allow`, and exit. Only a trusted
+    /// publisher's streams are listed and played.
     #[arg(long, value_name = "PUBLISHER_KEY", conflicts_with_all = ["relay", "distrust"])]
     trust: Option<String>,
     /// Stop trusting a publisher device key and forget the streams pinned to it, and exit.
@@ -122,10 +118,10 @@ struct Args {
     /// Verify the relay, print its catalog, and exit without opening a window.
     #[arg(long)]
     headless: bool,
-    /// Pair under automatic publisher policy and decode one frame from this stream.
+    /// Decode this stream across a key rotation and exit; its publisher must be trusted.
     #[arg(long, value_name = "STREAM_UUID")]
     verify_stream: Option<Uuid>,
-    /// Serve paired live streams to a browser on this loopback address instead of opening a
+    /// Serve trusted publishers' live streams to a browser on this loopback address instead of opening a
     /// window. The page at that address decodes with the browser's own H.264 decoder.
     #[arg(long, value_name = "ADDR", conflicts_with_all = ["headless", "verify_stream"])]
     serve: Option<SocketAddr>,
@@ -187,15 +183,11 @@ enum Event {
     Cursor(CursorUpdate),
     StreamStatus(Uuid, String),
     StreamError(Uuid, String),
-    PairingPrompt([u8; 32], String),
-    PairingApproved(Uuid, IdentityPublic),
 }
 
 enum Command {
     Refresh,
     Subscribe(Uuid, IdentityPublic, SubscriptionStart),
-    Pair(Uuid, IdentityPublic),
-    ConfirmPairing([u8; 32], bool),
 }
 
 struct Tile {
@@ -210,12 +202,6 @@ struct Tile {
     sequence: u64,
     status: String,
     seek_timestamp: u64,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct PairingState {
-    version: u16,
-    pending: Vec<(PairRequest, Option<PairOffer>)>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -239,7 +225,6 @@ struct ViewerApp {
     selected: usize,
     fullscreen: Option<Uuid>,
     layout: usize,
-    pairing_prompt: Option<([u8; 32], String)>,
 }
 
 impl ViewerApp {
@@ -256,7 +241,6 @@ impl ViewerApp {
             selected: 0,
             fullscreen: None,
             layout: 4,
-            pairing_prompt: None,
         }
     }
 
@@ -376,22 +360,6 @@ impl ViewerApp {
                         tile.status = error;
                     }
                 }
-                Event::PairingPrompt(request_id, authentication) => {
-                    self.pairing_prompt = Some((request_id, authentication));
-                    context.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                        egui::UserAttentionType::Informational,
-                    ));
-                }
-                Event::PairingApproved(stream_id, publisher) => {
-                    let _ = self.commands.send(Command::Subscribe(
-                        stream_id,
-                        publisher,
-                        SubscriptionStart::Live,
-                    ));
-                    context.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                        egui::UserAttentionType::Informational,
-                    ));
-                }
             }
         }
     }
@@ -492,11 +460,6 @@ impl eframe::App for ViewerApp {
                                         SubscriptionStart::Live,
                                     ));
                                 }
-                                if ui.button("Pair").clicked() {
-                                    let _ = self
-                                        .commands
-                                        .send(Command::Pair(descriptor.stream_id, descriptor.publisher));
-                                }
                                 if ui.button("⛶").clicked() {
                                     self.fullscreen = Some(descriptor.stream_id);
                                 }
@@ -564,24 +527,6 @@ impl eframe::App for ViewerApp {
                         }
                     }
                 });
-            if let Some((request_id, authentication)) = self.pairing_prompt.clone() {
-                egui::Window::new("Verify publisher")
-                    .collapsible(false)
-                    .show(&context, |ui| {
-                        ui.label("Compare this value with the publisher. Do they match?");
-                        ui.heading(authentication);
-                        ui.horizontal(|ui| {
-                            if ui.button("Yes, they match").clicked() {
-                                let _ = self.commands.send(Command::ConfirmPairing(request_id, true));
-                                self.pairing_prompt = None;
-                            }
-                            if ui.button("No").clicked() {
-                                let _ = self.commands.send(Command::ConfirmPairing(request_id, false));
-                                self.pairing_prompt = None;
-                            }
-                        });
-                    });
-            }
         });
     }
 }
@@ -714,52 +659,6 @@ pub fn run() -> Result<()> {
     .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
-/// Requests pairing for one stream and waits for the publisher's automatic approval.
-async fn pair_under_publisher_policy(
-    profile: &ConnectionProfile,
-    stream_id: Uuid,
-    publisher: IdentityPublic,
-) -> Result<()> {
-    let request = begin_pairing(profile, stream_id, publisher).await?;
-    let request_id = request.id()?;
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let mut socket = connect(profile).await?;
-            write_viewer(&mut socket, &ViewerMessage::FetchInbox).await?;
-            let mut approved = false;
-            loop {
-                match read_viewer(&mut socket).await? {
-                    RelayViewerMessage::PairDecision(decision)
-                        if decision.body.request_id == request_id =>
-                    {
-                        decision.verify(&request, &publisher)?;
-                        if !decision.body.approved || decision.body.stream_id != stream_id {
-                            anyhow::bail!("publisher rejected stream verification request");
-                        }
-                        remember_verified_publisher(profile, stream_id, publisher)?;
-                        approved = true;
-                    }
-                    RelayViewerMessage::PairOffer(_)
-                    | RelayViewerMessage::PairDecision(_)
-                    | RelayViewerMessage::KeyEnvelope(_) => {}
-                    RelayViewerMessage::InboxComplete => break,
-                    RelayViewerMessage::Error(error) => {
-                        anyhow::bail!("pairing inbox rejected: {}", error.detail)
-                    }
-                    _ => anyhow::bail!("unexpected pairing inbox response"),
-                }
-            }
-            if approved {
-                return Result::<()>::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .context("timed out waiting for automatic publisher approval")??;
-    Ok(())
-}
-
 async fn headless_verify_stream(profile: &ConnectionProfile, stream_id: Uuid) -> Result<()> {
     let mut catalog_socket = connect(profile).await?;
     write_viewer(&mut catalog_socket, &ViewerMessage::Catalog).await?;
@@ -773,9 +672,8 @@ async fn headless_verify_stream(profile: &ConnectionProfile, stream_id: Uuid) ->
         .find(|entry| entry.descriptor.body.stream_id == stream_id)
         .map(|entry| entry.descriptor.body.publisher)
         .context("requested verification stream is not in the catalog")?;
-    // A stream from a publisher trusted with `--trust` is already pinned and needs no pairing.
     if !pin_trusted_streams(profile, &catalog)?.contains_key(&stream_id) {
-        pair_under_publisher_policy(profile, stream_id, publisher).await?;
+        anyhow::bail!("stream is not from a trusted publisher; run `gcview --trust PUBLISHER_KEY`");
     }
 
     let keys = Arc::new(Mutex::new(KeyCache::default()));
@@ -855,16 +753,6 @@ async fn command_worker(
     mut commands: mpsc::UnboundedReceiver<Command>,
 ) {
     let keys = Arc::new(Mutex::new(KeyCache::default()));
-    let pairing_path = profile.state_dir.join("pending-pairings.bin");
-    let mut pending = match load_pairing_state(&pairing_path) {
-        Ok(pending) => pending,
-        Err(error) => {
-            let _ = events.send(Event::Status(format!(
-                "Pending pairing state is unusable: {error:#}"
-            )));
-            HashMap::new()
-        }
-    };
     let mut subscriptions: HashMap<Uuid, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut refresh_interval = tokio::time::interval(Duration::from_secs(5));
     refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -875,13 +763,13 @@ async fn command_worker(
                 command
             }
             _ = refresh_interval.tick() => {
-                refresh_all(&profile, &events, &keys, &mut pending).await;
+                refresh_all(&profile, &events, &keys).await;
                 continue;
             }
         };
         match command {
             Command::Refresh => {
-                refresh_all(&profile, &events, &keys, &mut pending).await;
+                refresh_all(&profile, &events, &keys).await;
             }
             Command::Subscribe(stream_id, publisher, start) => {
                 if let Some(previous) = subscriptions.remove(&stream_id) {
@@ -902,50 +790,6 @@ async fn command_worker(
                 });
                 subscriptions.insert(stream_id, task);
             }
-            Command::Pair(stream_id, publisher) => {
-                match begin_pairing(&profile, stream_id, publisher).await {
-                    Ok(request) => {
-                        if let Ok(request_id) = request.id() {
-                            pending.insert(request_id, (request, None));
-                            save_pairing_state(&pairing_path, &pending).ok();
-                            let _ = events.send(Event::Status(
-                                "Pairing request queued; waiting for publisher".into(),
-                            ));
-                        }
-                    }
-                    Err(error) => {
-                        let _ = events.send(Event::Status(format!("Pairing failed: {error:#}")));
-                    }
-                }
-            }
-            Command::ConfirmPairing(request_id, approved) => {
-                if approved {
-                    let result = async {
-                        let (request, offer) = pending
-                            .get(&request_id)
-                            .context("pairing request is no longer pending")?;
-                        let offer = offer.as_ref().context("publisher offer is not available")?;
-                        confirm_pairing(&profile, request, offer).await
-                    }
-                    .await;
-                    match result {
-                        Ok(()) => {
-                            let _ = events.send(Event::Status(
-                                "Viewer confirmation queued; waiting for publisher approval".into(),
-                            ));
-                        }
-                        Err(error) => {
-                            let _ = events.send(Event::Status(format!(
-                                "Pair confirmation failed: {error:#}"
-                            )));
-                        }
-                    }
-                } else {
-                    pending.remove(&request_id);
-                    save_pairing_state(&pairing_path, &pending).ok();
-                    let _ = events.send(Event::Status("Pairing comparison rejected".into()));
-                }
-            }
         }
     }
 }
@@ -954,149 +798,10 @@ async fn refresh_all(
     profile: &ConnectionProfile,
     events: &mpsc::UnboundedSender<Event>,
     keys: &Arc<Mutex<KeyCache>>,
-    pending: &mut PendingPairings,
 ) {
     if let Err(error) = refresh(profile, events, keys).await {
         let _ = events.send(Event::Status(format!("Connection failed: {error:#}")));
     }
-    if let Err(error) = refresh_pairing(profile, events, pending).await {
-        let _ = events.send(Event::Status(format!("Pairing refresh failed: {error:#}")));
-    }
-}
-
-async fn begin_pairing(
-    profile: &ConnectionProfile,
-    stream_id: Uuid,
-    publisher: IdentityPublic,
-) -> Result<PairRequest> {
-    if let Some(expected) = verified_publishers(profile)?.get(&stream_id)
-        && expected.id()? != publisher.id()?
-    {
-        anyhow::bail!("refusing to pair with a changed publisher identity");
-    }
-    let now = glacialcast_protocol::now_ms();
-    let request = PairRequest::new_with_credential(
-        &profile.identity,
-        publisher,
-        stream_id,
-        "gcview device".into(),
-        profile.credential.clone(),
-        now,
-        now.saturating_add(24 * 60 * 60 * 1_000),
-    )?;
-    let mut socket = connect(profile).await?;
-    write_viewer(
-        &mut socket,
-        &ViewerMessage::PairRequest(Box::new(request.clone())),
-    )
-    .await?;
-    match read_viewer(&mut socket).await? {
-        RelayViewerMessage::PairingQueued { request_id } if request_id == request.id()? => {
-            Ok(request)
-        }
-        RelayViewerMessage::Error(error) => {
-            anyhow::bail!("relay rejected pairing: {}", error.detail)
-        }
-        _ => anyhow::bail!("unexpected pairing response"),
-    }
-}
-
-async fn refresh_pairing(
-    profile: &ConnectionProfile,
-    events: &mpsc::UnboundedSender<Event>,
-    pending: &mut HashMap<[u8; 32], (PairRequest, Option<PairOffer>)>,
-) -> Result<()> {
-    let mut socket = connect(profile).await?;
-    write_viewer(&mut socket, &ViewerMessage::FetchInbox).await?;
-    loop {
-        match read_viewer(&mut socket).await? {
-            RelayViewerMessage::PairOffer(offer) => {
-                let prompt =
-                    if let Some((request, stored)) = pending.get_mut(&offer.body.request_id) {
-                        offer.verify(
-                            request,
-                            glacialcast_protocol::now_ms(),
-                            24 * 60 * 60 * 1_000,
-                        )?;
-                        let authentication = authentication_string(request, &offer)?;
-                        *stored = Some(offer);
-                        Some((request.id()?, authentication))
-                    } else {
-                        None
-                    };
-                if let Some((request_id, authentication)) = prompt {
-                    save_pairing_state(&profile.state_dir.join("pending-pairings.bin"), pending)?;
-                    let _ = events.send(Event::PairingPrompt(request_id, authentication));
-                }
-            }
-            RelayViewerMessage::PairDecision(decision) => {
-                if let Some((request, _)) = pending.get(&decision.body.request_id) {
-                    decision.verify(request, &request.body.publisher)?;
-                    if decision.body.approved {
-                        remember_verified_publisher(
-                            profile,
-                            request.body.stream_id,
-                            request.body.publisher,
-                        )?;
-                    }
-                    let status = if decision.body.approved {
-                        "Publisher approved this viewer"
-                    } else {
-                        "Publisher rejected this viewer"
-                    };
-                    let _ = events.send(Event::Status(status.into()));
-                    if decision.body.approved {
-                        let _ = events.send(Event::PairingApproved(
-                            request.body.stream_id,
-                            request.body.publisher,
-                        ));
-                    }
-                }
-                pending.remove(&decision.body.request_id);
-                save_pairing_state(&profile.state_dir.join("pending-pairings.bin"), pending)?;
-            }
-            RelayViewerMessage::InboxComplete => return Ok(()),
-            RelayViewerMessage::KeyEnvelope(_) => {}
-            RelayViewerMessage::Error(error) => {
-                anyhow::bail!("pairing inbox rejected: {}", error.detail)
-            }
-            _ => anyhow::bail!("unexpected pairing inbox response"),
-        }
-    }
-}
-
-fn load_pairing_state(path: &Path) -> Result<PendingPairings> {
-    let bytes = match read_private(path, MAX_PAIRING_STATE_BYTES) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let (state, remainder) = postcard::take_from_bytes::<PairingState>(&bytes)?;
-    if !remainder.is_empty()
-        || state.version != PAIRING_STATE_VERSION
-        || postcard::to_stdvec(&state)? != bytes
-    {
-        anyhow::bail!("pending pairing state is invalid or non-canonical");
-    }
-    let mut pending = HashMap::new();
-    for pair in state.pending {
-        let id = pair.0.id()?;
-        if pending.insert(id, pair).is_some() {
-            anyhow::bail!("pending pairing state contains duplicate requests");
-        }
-    }
-    Ok(pending)
-}
-
-fn save_pairing_state(path: &Path, pending: &PendingPairings) -> Result<()> {
-    let mut entries: Vec<_> = pending.values().cloned().collect();
-    entries.sort_by_key(|(request, _)| request.id().unwrap_or([0; 32]));
-    let encoded = postcard::to_stdvec(&PairingState {
-        version: PAIRING_STATE_VERSION,
-        pending: entries,
-    })?;
-    replace_private(path, &encoded, MAX_PAIRING_STATE_BYTES)?;
-    Ok(())
 }
 
 fn verified_publishers(profile: &ConnectionProfile) -> Result<HashMap<Uuid, IdentityPublic>> {
@@ -1230,7 +935,7 @@ fn pin_trusted_streams(
 }
 
 /// Stops trusting `publisher` and forgets every stream pinned to it, so none of its streams
-/// plays again until it is trusted or paired anew.
+/// plays again until it is trusted anew.
 fn distrust_publisher(state_dir: &Path, publisher: IdentityPublic) -> Result<()> {
     {
         let _lock = lock_private(
@@ -1307,28 +1012,6 @@ fn load_verified_publishers_unlocked(path: &Path) -> Result<HashMap<Uuid, Identi
         previous = Some(stream_id);
     }
     Ok(publishers)
-}
-
-async fn confirm_pairing(
-    profile: &ConnectionProfile,
-    request: &PairRequest,
-    offer: &PairOffer,
-) -> Result<()> {
-    let confirmation = ViewerConfirmation::approve(
-        &profile.identity,
-        request,
-        offer,
-        glacialcast_protocol::now_ms(),
-    )?;
-    let mut socket = connect(profile).await?;
-    write_viewer(&mut socket, &ViewerMessage::PairConfirmation(confirmation)).await?;
-    match read_viewer(&mut socket).await? {
-        RelayViewerMessage::PairingQueued { request_id } if request_id == request.id()? => Ok(()),
-        RelayViewerMessage::Error(error) => {
-            anyhow::bail!("relay rejected confirmation: {}", error.detail)
-        }
-        _ => anyhow::bail!("unexpected confirmation response"),
-    }
 }
 
 async fn connect(profile: &ConnectionProfile) -> Result<NoiseSocket<TcpStream>> {
@@ -1411,17 +1094,7 @@ async fn refresh(
         _ => anyhow::bail!("unexpected catalog response"),
     };
     let verified = pin_trusted_streams(profile, &catalog)?;
-    let mut hidden_mismatches = 0usize;
-    catalog.retain(|entry| {
-        let stream_id = entry.descriptor.body.stream_id;
-        let matches = verified
-            .get(&stream_id)
-            .is_none_or(|expected| expected.id().ok() == entry.descriptor.body.publisher.id().ok());
-        if !matches {
-            hidden_mismatches = hidden_mismatches.saturating_add(1);
-        }
-        matches
-    });
+    let hidden = keep_pinned_streams(&mut catalog, &verified);
     let publishers: HashMap<[u8; 32], IdentityPublic> = catalog
         .iter()
         .map(|entry| {
@@ -1457,12 +1130,51 @@ async fn refresh(
         }
     }
     let _ = events.send(Event::Catalog(catalog));
-    if hidden_mismatches > 0 {
+    if hidden.changed_publisher > 0 {
         let _ = events.send(Event::Status(format!(
-            "Hidden {hidden_mismatches} stream(s) whose publisher identity changed"
+            "Hidden {} stream(s) whose publisher identity changed",
+            hidden.changed_publisher
+        )));
+    } else if hidden.untrusted > 0 {
+        let _ = events.send(Event::Status(format!(
+            "Hidden {} stream(s) from publishers this viewer does not trust; run `gcview --trust PUBLISHER_KEY`",
+            hidden.untrusted
         )));
     }
     Ok(())
+}
+
+/// Streams left out of the catalog shown to the operator, by reason.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct HiddenStreams {
+    /// Sent by a publisher the operator has not trusted.
+    untrusted: usize,
+    /// Pinned to one publisher and now presented under another.
+    changed_publisher: usize,
+}
+
+/// Keeps only the streams pinned to the publisher that presents them. Nothing else is listed,
+/// subscribed to, or has its key envelopes opened: a relay cannot introduce a publisher.
+fn keep_pinned_streams(
+    catalog: &mut Vec<CatalogEntry>,
+    verified: &HashMap<Uuid, IdentityPublic>,
+) -> HiddenStreams {
+    let mut hidden = HiddenStreams::default();
+    catalog.retain(|entry| {
+        let stream = &entry.descriptor.body;
+        match verified.get(&stream.stream_id) {
+            Some(pinned) if *pinned == stream.publisher => true,
+            Some(_) => {
+                hidden.changed_publisher += 1;
+                false
+            }
+            None => {
+                hidden.untrusted += 1;
+                false
+            }
+        }
+    });
+    hidden
 }
 
 async fn subscribe(
@@ -1867,6 +1579,38 @@ mod tests {
             "a distrusted publisher's streams must stop being accepted"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_streams_pinned_to_their_presenting_publisher_are_listed() {
+        let (trusted, stranger, impostor) = (
+            IdentitySecret::generate(),
+            IdentitySecret::generate(),
+            IdentitySecret::generate(),
+        );
+        let verified = HashMap::from([
+            (Uuid::from_u128(1), trusted.public().unwrap()),
+            (Uuid::from_u128(3), trusted.public().unwrap()),
+        ]);
+        let mut catalog = vec![
+            catalog_entry(&trusted, 1),
+            catalog_entry(&stranger, 2),
+            catalog_entry(&impostor, 3),
+        ];
+        let hidden = keep_pinned_streams(&mut catalog, &verified);
+        assert_eq!(
+            hidden,
+            HiddenStreams {
+                untrusted: 1,
+                changed_publisher: 1
+            }
+        );
+        assert_eq!(
+            catalog.len(),
+            1,
+            "a relay must not be able to introduce a publisher"
+        );
+        assert_eq!(catalog[0].descriptor.body.stream_id, Uuid::from_u128(1));
     }
 
     #[test]

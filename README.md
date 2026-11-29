@@ -44,24 +44,12 @@ gcview --trust "$(ssh desk gcpub allow "$(gcview --identity)")"
 STREAM_UUID` narrows it) and prints the publisher's key. `gcview --trust` makes
 the viewer accept that publisher's streams. Both keys are public.
 
-Without such a channel, pair through the relay instead. Select a stream and
-click **Pair**. Compare the three words and two digits shown by viewer and
-publisher through an independent channel. The viewer must answer yes, then the
-publisher lists and accepts the confirmed request:
-
-```sh
-target/release/gcpub --relay relay.example:8900 requests
-target/release/gcpub --relay relay.example:8900 approve REQUEST_PREFIX
-# or approve every request that has already completed viewer confirmation
-target/release/gcpub --relay relay.example:8900 approve-all
-```
-
-A pairing approval is permanent for that viewer identity on the requested
-stream only. `gcpub revoke VIEWER` removes every grant a viewer holds, and
+`gcpub revoke VIEWER` removes every grant a viewer holds, and
 `--stream STREAM_UUID` only that stream's. An active publisher then rotates the
-group key and forces a new IDR before publishing more.
+group key and forces a new IDR before publishing more. `gcpub viewers` lists the
+devices that hold a grant.
 
-To watch paired streams in a browser instead of the window, run the viewer as a
+To watch trusted publishers' streams in a browser instead of the window, run the viewer as a
 local gateway and open the address it prints. It shows live video and the cursor,
 decrypts locally, and accepts loopback addresses only:
 
@@ -70,15 +58,13 @@ target/release/gcview relay.example:8899 --serve 127.0.0.1:8898
 ```
 
 The viewer exposes **History**, a retained-range slider, **Go**, and **Live**.
-Newly approved viewers receive retained key envelopes newest-first, so older
-history can become playable after live playback starts. Catalog and pairing
-state refresh automatically; active tiles reconnect from their last decrypted
-sequence. A publisher identity learned from a valid signed approval is pinned
-to that stream and a later mismatch is hidden rather than silently accepted.
-Intentional publisher replacement requires
-`gcview RELAY --forget-publisher STREAM_UUID` followed by a new pairing. A
-publisher trusted by device key is pinned again on the next refresh, so stop
-trusting it with `gcview --distrust PUBLISHER_KEY` instead.
+Newly allowed viewers receive retained key envelopes newest-first, so older
+history can become playable after live playback starts. The catalog refreshes
+automatically; active tiles reconnect from their last decrypted sequence. A
+trusted publisher's identity is pinned to each of its streams, and a later
+mismatch is hidden rather than silently accepted.
+Replacing a publisher intentionally requires `gcview --distrust OLD_KEY` and
+then `gcview --trust NEW_KEY`.
 
 ## Configuration
 
@@ -97,24 +83,8 @@ The publisher reads private `client.toml`; see
 `packaging/client.toml.example`. `history_bytes` and `history_seconds` bound the
 private group-key history used to authorize a new viewer. Defaults are 100 MiB
 and 24 hours. One publishing process exclusively owns a state directory;
-monitor threads merge per-stream history under a private file lock. Pairing
-offers, decisions, and retained-key delivery use durable retry outboxes.
-
-Viewer approval policy lives in the publisher state directory as private
-`config.toml`; see `packaging/publisher.toml.example`. The running publisher
-reloads this policy and its revocation list while it polls for requests:
-
-```toml
-[viewers]
-policy = "required" # required, open, or trusted_ca
-# trusted_authority_file = "/secure/viewer-ca.pub"
-# trusted_revocations_file = "/secure/viewer-ca.crl"
-```
-
-`open` approves every requesting identity. It preserves wire encryption but a
-malicious relay can request approval as a viewer, so use it only when that is
-the intended policy. `trusted_ca` automatically approves a valid viewer
-credential embedded in its signed pairing request.
+monitor threads merge per-stream history under a private file lock.
+Retained-key delivery to a newly allowed viewer uses a durable retry outbox.
 
 Create and use an offline CA with `gcrelay pki create-ca`, device
 `credential-request` commands, `gcrelay pki issue`, and `gcrelay pki revoke`.
@@ -129,8 +99,8 @@ scripts/verify-native-e2e.sh
 ```
 
 The native E2E gate starts real relay, publisher, and viewer-diagnostic
-processes. Its protocol integration test also performs both sides of pairing,
-opens an HPKE envelope, and decrypts retained signed media.
+processes, exchanges device keys, decodes across a key rotation, and confirms
+that a revoked viewer stops decoding.
 
 See [architecture](docs/architecture.md), [Internet deployment](docs/internet-deployment.md),
 [testing](docs/testing-demo-guide.md), and [compatibility](docs/compatibility.md).

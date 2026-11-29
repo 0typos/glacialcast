@@ -71,11 +71,9 @@ credential validation succeeds. Distribute an explicit relay Noise pin when
 possible; TOFU is intentionally the low-friction fallback.
 
 Public admission is a supported policy. It reveals stream names and lets any
-Noise peer connect, but does not reveal media keys. Publisher approval remains
-separate. With publisher policy `required`, a malicious relay cannot substitute
-a viewer because both endpoints must confirm the same signed transcript. With
-publisher policy `open`, the relay can request a content-key envelope by
-design.
+Noise peer connect and publish, but does not reveal media keys. Viewing remains
+separate: a publisher seals content keys only to the viewer device keys its
+operator allowed with `gcpub allow`, and a relay cannot add one.
 
 Firewall each listener to the populations that need it. The relay also enforces
 configured connection, timeout, stream, group, envelope, per-publisher, and

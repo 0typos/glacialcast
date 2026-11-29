@@ -25,9 +25,8 @@ GLACIALCAST_FUZZ_SECONDS=30 scripts/verify-fuzz.sh
 
 `verify-native-e2e.sh` uses a deterministic 64×64 OpenH264 test source. It
 starts real `gcrelay`, `gcpub`, and `gcview --headless` processes with unique
-temporary state and loopback ports. A relay integration test separately proves
-manual two-sided pairing, durable offline queues, publisher signatures, HPKE
-key delivery, retained subscription, and successful epoch/media decryption.
+temporary state and loopback ports. The viewer is authorized by exchanged
+device keys, decodes across a key rotation, and must stop decoding once revoked.
 
 ## Interactive demo
 
@@ -40,12 +39,12 @@ gcpub --foreground --no-config --capture test --encoder openh264 \
 gcview 127.0.0.1:8899
 ```
 
-Pair through the viewer and use `gcpub requests` followed by `gcpub approve`.
-For the browser gateway, close the window, run `gcview 127.0.0.1:8899 --serve
+Give the viewer access with
+`gcview --trust "$(gcpub allow "$(gcview --identity)")"`, run as the account
+that runs the publisher. For the browser gateway, close the window, run `gcview 127.0.0.1:8899 --serve
 127.0.0.1:8898` with the same state directory, and confirm the page plays each
-paired stream, draws the cursor where the pointer is, and that a request with
-another `Host` header receives 403.
-Verify the yes/no authentication string cannot be skipped. Exercise layouts
+trusted stream, draws the cursor where the pointer is, and that a request with
+another `Host` header receives 403. Exercise layouts
 1/2/4/6, Enter/Escape fullscreen, left/right stream switching, retained slider,
 and return-to-live.
 
@@ -63,9 +62,10 @@ headless CI run.
   confirm signed admission reveals no catalog.
 - Tamper with descriptors, envelopes, ciphertext, sequence, or stream identity
   and confirm the viewer rejects it.
-- Confirm a manual publisher decision is impossible before viewer confirmation.
+- Confirm a viewer that was never allowed, or was revoked, decodes nothing.
 - Revoke an active viewer and confirm the next group uses a new key and IDR.
-- Restart each peer during pairing/history and confirm durable state resumes.
+- Restart the publisher while retained keys are owed to a newly allowed viewer
+  and confirm delivery resumes.
 - Confirm files containing identities, approvals, credentials, and retained
   keys reject symlinks and non-private permissions.
 
