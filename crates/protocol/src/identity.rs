@@ -1,7 +1,9 @@
 //! Persistent publisher and viewer application identities.
 
+use crate::credential::CredentialRole;
 use crate::entropy;
 use crate::private_state::{create_private, read_private};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hpke::{Deserializable, Kem as _, Serializable, kem::X25519HkdfSha256};
 use serde::{Deserialize, Serialize};
@@ -73,6 +75,9 @@ pub enum IdentityError {
     /// A canonical value could not be serialized.
     #[error("identity serialization failed: {0}")]
     Postcard(#[from] postcard::Error),
+    /// A textual device key has the wrong prefix or is not a canonical identity.
+    #[error("invalid device key: {0}")]
+    DeviceKey(&'static str),
     /// Private identity state could not be read or durably written.
     #[error("identity state I/O failed: {0}")]
     Io(#[from] io::Error),
@@ -121,6 +126,50 @@ impl IdentityPublic {
         digest.update(IDENTITY_FINGERPRINT_PREFIX);
         digest.update(encoded);
         Ok(digest.finalize().into())
+    }
+
+    /// Formats this identity as the one-line device key that operators exchange between a
+    /// viewer and a publisher: a role prefix, then the unpadded URL-safe base64 of the
+    /// canonical encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the identity is invalid or cannot be serialized.
+    pub fn to_device_key(&self, role: CredentialRole) -> Result<String, IdentityError> {
+        self.validate()?;
+        let encoded = URL_SAFE_NO_PAD.encode(postcard::to_stdvec(self)?);
+        Ok(format!("{}{encoded}", device_key_prefix(role)))
+    }
+
+    /// Parses a device key that must belong to `role`.
+    ///
+    /// The role prefix keeps a publisher key from being granted viewing access, or a viewer
+    /// key from being trusted as a publisher, by a mistaken paste.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for another role's prefix, malformed base64, a truncated or
+    /// non-canonical encoding, trailing data, or invalid key material.
+    pub fn from_device_key(text: &str, role: CredentialRole) -> Result<Self, IdentityError> {
+        let encoded =
+            text.trim()
+                .strip_prefix(device_key_prefix(role))
+                .ok_or(IdentityError::DeviceKey(match role {
+                    CredentialRole::Publisher => "expected a publisher key beginning with gcp1:",
+                    CredentialRole::Viewer => "expected a viewer key beginning with gcv1:",
+                }))?;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| IdentityError::DeviceKey("the key is not URL-safe base64"))?;
+        let (identity, remainder) = postcard::take_from_bytes::<Self>(&bytes)
+            .map_err(|_| IdentityError::DeviceKey("the key is truncated or malformed"))?;
+        if !remainder.is_empty() || postcard::to_stdvec(&identity)? != bytes {
+            return Err(IdentityError::DeviceKey(
+                "the key has trailing or non-canonical data",
+            ));
+        }
+        identity.validate()?;
+        Ok(identity)
     }
 
     pub(crate) fn verifying_key(&self) -> Result<VerifyingKey, IdentityError> {
@@ -343,11 +392,73 @@ pub fn load_or_create_identity(path: &Path) -> Result<IdentitySecret, IdentityEr
     }
 }
 
+/// Prefix of a textual device key for `role`; the digit versions the text format.
+fn device_key_prefix(role: CredentialRole) -> &'static str {
+    match role {
+        CredentialRole::Publisher => "gcp1:",
+        CredentialRole::Viewer => "gcv1:",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
     use uuid::Uuid;
+
+    #[test]
+    fn device_key_round_trips_for_its_own_role_only() {
+        let identity = IdentitySecret::generate().public().unwrap();
+        let key = identity.to_device_key(CredentialRole::Viewer).unwrap();
+        assert!(key.starts_with("gcv1:"));
+        assert_eq!(
+            IdentityPublic::from_device_key(&format!(" {key}\n"), CredentialRole::Viewer).unwrap(),
+            identity
+        );
+        assert!(
+            IdentityPublic::from_device_key(&key, CredentialRole::Publisher).is_err(),
+            "a viewer key must not be accepted where a publisher key is expected"
+        );
+    }
+
+    #[test]
+    fn device_key_rejects_truncation_trailing_data_and_invalid_keys() {
+        let identity = IdentitySecret::generate().public().unwrap();
+        let key = identity.to_device_key(CredentialRole::Publisher).unwrap();
+        let reencode = |bytes: &[u8]| format!("gcp1:{}", URL_SAFE_NO_PAD.encode(bytes));
+        let bytes = URL_SAFE_NO_PAD.decode(&key["gcp1:".len()..]).unwrap();
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        let mut zero_kem = bytes.clone();
+        let kem_start = zero_kem.len() - IDENTITY_KEY_LEN;
+        zero_kem[kem_start..].fill(0);
+        for length in 0..bytes.len() {
+            let truncated = reencode(&bytes[..length]);
+            assert!(
+                IdentityPublic::from_device_key(&truncated, CredentialRole::Publisher).is_err(),
+                "a key truncated to {length} bytes must be rejected"
+            );
+        }
+        // The version as a two-byte varint decodes to the same number but is not canonical.
+        let mut long_version = vec![bytes[0] | 0x80, 0];
+        long_version.extend(&bytes[1..]);
+        let mut wrong_version = bytes.clone();
+        wrong_version[0] = wrong_version[0].wrapping_add(1);
+        for malformed in [
+            reencode(&long_version),
+            reencode(&wrong_version),
+            format!("{key}="),
+            reencode(&trailing),
+            reencode(&zero_kem),
+            "gcp1:not base64!".to_string(),
+            "gcp1:".to_string(),
+        ] {
+            assert!(
+                IdentityPublic::from_device_key(&malformed, CredentialRole::Publisher).is_err(),
+                "{malformed} must be rejected"
+            );
+        }
+    }
 
     #[test]
     fn identity_signatures_are_bound_to_domain_value_and_key() {

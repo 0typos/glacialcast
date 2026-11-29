@@ -13,6 +13,13 @@ libfuzzer-sys = "0.4"
 uuid = "1"
 
 [[bin]]
+name = "device_key"
+path = "fuzz_targets/device_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "noise_segment"
 path = "fuzz_targets/noise_segment.rs"
 test = false

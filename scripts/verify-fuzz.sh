@@ -36,6 +36,7 @@ ephemeral="${GLACIALCAST_FUZZ_EPHEMERAL:-0}"
 for target in \
   noise_segment \
   cursor_batch \
+  device_key \
   native_wire \
   pair_request \
   h264_epoch; do
