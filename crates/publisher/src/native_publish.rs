@@ -20,7 +20,11 @@ use glacialcast_protocol::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::Path, time::Duration};
-use tokio::{net::TcpStream, sync::watch};
+use tokio::{
+    net::TcpStream,
+    sync::watch,
+    time::{MissedTickBehavior, interval},
+};
 use uuid::Uuid;
 
 const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
@@ -292,7 +296,12 @@ pub(super) async fn run_native_client(
     let mut group: Option<GroupEncryptor> = None;
     let mut cursor_bitmap_state = super::CursorBitmapState::default();
 
+    // Deadline pacing: a tick is due every frame period however long the frame's work took.
+    let mut pace = interval(Duration::from_secs_f64(1.0 / args.fps));
+    pace.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let published: Result<()> = async {
     loop {
+        pace.tick().await;
         if *shutdown.borrow() {
             return Ok(());
         }
@@ -479,11 +488,20 @@ pub(super) async fn run_native_client(
             history_bytes,
             history_age_ms,
         );
-        replace_stream_key_history(&history_path, stream_id, &key_history)?;
+        // A retained key counts as published once it has content; record that once per group.
+        // Later frames only grow the byte count, which the next group's write carries.
+        if starts_group {
+            replace_stream_key_history(&history_path, stream_id, &key_history)?;
+        }
         frame_index = frame_index.saturating_add(1);
         timestamp = timestamp.saturating_add(u64::from(duration));
-        tokio::time::sleep(Duration::from_secs_f64(1.0 / args.fps)).await;
     }
+    }
+    .await;
+    // Frames after a group's first grow its byte count only in memory. Store the final count
+    // however publication ended, or each restart would retain one group beyond the byte limit.
+    let saved = replace_stream_key_history(&history_path, stream_id, &key_history);
+    published.and(saved)
 }
 
 trait IdentityPublicExt {

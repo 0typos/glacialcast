@@ -3096,7 +3096,7 @@ fn run_pipewire_loop(
         expected_height: height,
         min_frame_interval: Duration::from_secs_f64(1.0 / fps.clamp(0.5, 15.0)),
         require_cursor_metadata,
-        last_frame_copied_at: None,
+        next_frame_due: None,
         last_cursor_state: None,
         cursor_meta_missing_since: None,
         cursor_meta_verified: false,
@@ -3262,12 +3262,12 @@ fn run_pipewire_loop(
                 modifier,
             );
             let now = Instant::now();
-            if let Some(last_frame_copied_at) = user_data.last_frame_copied_at
-                && now.duration_since(last_frame_copied_at) < user_data.min_frame_interval
-            {
+            let Some(next_frame_due) =
+                next_frame_due(user_data.next_frame_due, now, user_data.min_frame_interval)
+            else {
                 return;
-            }
-            user_data.last_frame_copied_at = Some(now);
+            };
+            user_data.next_frame_due = Some(next_frame_due);
 
             let (frame_data, frame_stride, frame_format, frame_width, frame_height) =
                 if needs_gpu_readback {
@@ -3506,7 +3506,7 @@ fn run_pipewire_video_loop(
         expected_height: height,
         min_frame_interval: Duration::from_secs_f64(1.0 / fps.clamp(0.5, 15.0)),
         require_cursor_metadata,
-        last_frame_copied_at: None,
+        next_frame_due: None,
         last_cursor_state: None,
         cursor_meta_missing_since: None,
         cursor_meta_verified: false,
@@ -3671,12 +3671,12 @@ fn run_pipewire_video_loop(
                 _ => chunk_size,
             };
             let now = Instant::now();
-            if let Some(last_frame_copied_at) = user_data.last_frame_copied_at
-                && now.duration_since(last_frame_copied_at) < user_data.min_frame_interval
-            {
+            let Some(next_frame_due) =
+                next_frame_due(user_data.next_frame_due, now, user_data.min_frame_interval)
+            else {
                 return;
-            }
-            user_data.last_frame_copied_at = Some(now);
+            };
+            user_data.next_frame_due = Some(next_frame_due);
 
             let fd = data.fd();
             let map_offset = data.as_raw().mapoffset as usize;
@@ -5082,6 +5082,20 @@ fn format_prop_pairs(props: &[(String, String)]) -> String {
     entries.join(", ")
 }
 
+/// Decides whether the compositor frame arriving at `now` is sampled, returning the next due
+/// time when it is. Called for every PipeWire buffer before any copy or readback.
+///
+/// The schedule advances by whole intervals rather than from `now`, so waiting for the next
+/// compositor frame does not lower the long-run rate. After a stall it restarts from `now`
+/// instead of sampling a burst.
+fn next_frame_due(due: Option<Instant>, now: Instant, interval: Duration) -> Option<Instant> {
+    match due {
+        Some(due) if now < due => None,
+        Some(due) if now < due + interval => Some(due + interval),
+        _ => Some(now + interval),
+    }
+}
+
 /// Whether a negotiated PipeWire buffer size is the compositor-reported source under one uniform
 /// scale, checked before any frame of a newly negotiated stream is accepted.
 ///
@@ -5112,7 +5126,7 @@ struct PipewireUserData {
     expected_height: u32,
     min_frame_interval: Duration,
     require_cursor_metadata: bool,
-    last_frame_copied_at: Option<Instant>,
+    next_frame_due: Option<Instant>,
     last_cursor_state: Option<PipewireCursorState>,
     cursor_meta_missing_since: Option<Instant>,
     cursor_meta_verified: bool,
@@ -5209,7 +5223,7 @@ struct PipewireVideoUserData {
     expected_height: u32,
     min_frame_interval: Duration,
     require_cursor_metadata: bool,
-    last_frame_copied_at: Option<Instant>,
+    next_frame_due: Option<Instant>,
     last_cursor_state: Option<PipewireCursorState>,
     cursor_meta_missing_since: Option<Instant>,
     cursor_meta_verified: bool,
@@ -5590,6 +5604,56 @@ mod tests {
         assert_eq!(parse_update_rate("15").unwrap(), 15.0);
         assert!(parse_update_rate("0.25").is_err());
         assert!(parse_update_rate("16").is_err());
+    }
+
+    /// Counts the frames sampled from a compositor that presents one every `frame_period`.
+    fn sampled_frames(frame_period: Duration, interval: Duration, span: Duration) -> u32 {
+        let start = Instant::now();
+        let mut due = None;
+        let mut sampled = 0;
+        let mut elapsed = Duration::ZERO;
+        while elapsed < span {
+            if let Some(next) = next_frame_due(due, start + elapsed, interval) {
+                due = Some(next);
+                sampled += 1;
+            }
+            elapsed += frame_period;
+        }
+        sampled
+    }
+
+    #[test]
+    fn sampling_rate_does_not_drift_by_a_compositor_frame() {
+        // At 165 Hz the eleventh frame lands just short of a 15 fps interval. Sampling "one
+        // interval after the last sample" therefore took every twelfth: 13.75 fps, 138 frames.
+        let sampled = sampled_frames(
+            Duration::from_nanos(6_060_606),
+            Duration::from_micros(66_667),
+            Duration::from_secs(10),
+        );
+        assert!(
+            (149..=151).contains(&sampled),
+            "ten seconds at 15 fps must sample 150 frames, sampled {sampled}"
+        );
+    }
+
+    #[test]
+    fn sampling_does_not_burst_after_a_stall() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(100);
+        let due = next_frame_due(None, start, interval);
+        let after_stall = start + Duration::from_secs(5);
+        let resumed = next_frame_due(due, after_stall, interval);
+        assert_eq!(
+            resumed,
+            Some(after_stall + interval),
+            "the schedule must restart from the first frame after a stall"
+        );
+        assert_eq!(
+            next_frame_due(resumed, after_stall + Duration::from_millis(10), interval),
+            None,
+            "a frame inside the restarted interval must be skipped"
+        );
     }
 
     #[test]
