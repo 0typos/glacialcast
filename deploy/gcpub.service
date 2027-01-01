@@ -35,8 +35,9 @@ StateDirectoryMode=0700
 # Frame rate, cursor rate, and frame size are left at their defaults, which are
 # the values the bandwidth and cursor gates measure.
 #
-# Every output is published as its own end-to-end encrypted stream. Set
-# all_monitors = false in client.toml to publish only the primary one.
+# On Niri this publishes all outputs immediately. To restrict the selection,
+# remove --all-monitors in an ExecStart override AND set all_monitors = false
+# in client.toml. On portal desktops the portal determines the selection.
 ExecStart=/usr/local/bin/gcpub \
     --foreground \
     --ingest-addr 127.0.0.1:8900 \

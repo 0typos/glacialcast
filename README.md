@@ -6,27 +6,38 @@ updates the pointer independently. Viewers open a private link in their browser.
 
 ## Share in a browser
 
-Install the `gcpub` client package or [build from source](docs/internet-deployment.md#install-the-desktop-service).
-Configure the [local HTTPS proxy](docs/internet-deployment.md#private-browser-sharing).
-Enable the service as the desktop user in the graphical session.
+**Viewers** open the invitation in a browser. Firefox and Chrome have
+[passed the Linux viewer tests](docs/support-matrix.md#direct-browser-sharing).
+No extension, account or player installation is needed.
+
+**Presenters** need a Wayland session with PipeWire, a systemd user session
+and a private HTTPS address. [Install `gcpub`](docs/internet-deployment.md#install-the-desktop-service)
+from an RPM, DEB, archive or checkout and set up the
+[HTTPS proxy](docs/internet-deployment.md#private-browser-sharing).
+Run these commands as the desktop user.
 
 ```sh
+systemctl --user daemon-reload
 systemctl --user enable --now glacialcast-share.service
-```
-
-The service starts idle at login. On first setup, wait for `gcpub share status`
-to report `Idle`, then open the settings page on the desktop.
-
-```sh
+gcpub share status
 gcpub share ui
 ```
 
-Enter the HTTPS address, select your screens and choose **Start sharing**.
-Copy the link. Match the browser's code before approving it, or set a
-trusted LAN subnet for automatic approval while idle.
-Every admitted browser can rewind through the retained part of this share,
-including time before it joined. **Stop sharing** clears the link, grants
-and history. Settings survive restarts.
+The service starts **Idle** at login. It captures nothing until you start a share.
+
+1. Set **Viewer address** to the private HTTPS origin, such as
+   `https://desk.example`. To admit LAN invitees automatically, enter your
+   trusted IPv4 subnet under **Auto-approve on LAN**. Leave it blank for
+   manual approval.
+2. On Niri, select the screens to share. Choose **Start sharing**. Other
+   Wayland desktops prompt for screens at this point.
+3. Use **Copy link** and send the invitation privately. For each manual
+   request, match the code in the viewer's browser before choosing **Approve**.
+
+Every admitted browser can rewind through the retained part of the current
+share, including time before it joined. **Stop sharing** clears the link,
+approvals and playback. Settings survive restarts.
+
 
 ### Watching and rewinding
 
@@ -87,18 +98,12 @@ service uses `gcpub share` and works without a relay or a viewer install.
 
 ## Verification and documentation
 
-Run the [direct browser check](docs/testing-demo-guide.md#direct-browser-sharing)
-on a Linux host with the listed graphical dependencies. It uses an isolated
-desktop and tests approval, screen switching, pointer motion and rewind.
+The [browser test guide](docs/testing-demo-guide.md#direct-browser-sharing)
+covers the isolated Wayland desktop, Chrome and Firefox. It checks approvals,
+screen switching, pointer motion and rewind. Run it separately from
+`scripts/verify-quality.sh full`, which covers the workspace, native streaming
+and release archive.
 
-```sh
-cargo build --release --locked --bin gcpub
-uv run --script scripts/verify-share.py
-```
-
-Run `scripts/verify-quality.sh standard` for routine changes. The `full`
-profile adds native end-to-end and packaging checks. Run the browser check
-separately for changes to direct sharing.
 
 See [architecture](docs/architecture.md), [Internet deployment](docs/internet-deployment.md),
 [testing](docs/testing-demo-guide.md), and [compatibility](docs/compatibility.md).

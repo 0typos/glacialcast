@@ -1,19 +1,85 @@
 # Internet deployment
 
+## Install the desktop service
+
+For direct browser sharing, install **`gcpub` only** on the Wayland desktop.
+It includes the player and settings page. You need PipeWire, a systemd user
+session and the XDG desktop portal to open the settings page. On Niri the
+service can list screens by connector and follow keyboard focus. Other
+desktops need a ScreenCast portal with separate cursor metadata.
+
+### From a package
+
+From a directory containing one matching desktop package, run the command
+for your distribution. Use a build for your architecture and glibc version.
+
+```sh
+# Fedora
+sudo dnf install ./gcpub-*.rpm
+```
+
+```sh
+# Debian or Ubuntu
+sudo apt install ./gcpub_*.deb
+```
+
+The package installs the user service and an offline guide at
+`/usr/share/doc/gcpub/README.md`. It leaves the service stopped on first
+install. Continue with [private HTTPS](#private-browser-sharing).
+
+### From a checkout or archive
+
+For a source checkout, install Rust with [rustup](https://rustup.rs/).
+The repository pins the toolchain. Install the build dependencies for
+your distribution.
+
+```sh
+# Fedora
+sudo dnf install gcc clang clang-devel pkgconf-pkg-config pipewire-devel mesa-libgbm-devel
+```
+
+```sh
+# Ubuntu
+sudo apt install build-essential clang libclang-dev pkg-config libpipewire-0.3-dev libgbm-dev libexpat1-dev
+```
+
+From the checkout root, check prerequisites and build the publisher.
+
+```sh
+scripts/verify-prerequisites.sh
+cargo build --locked --release -p gcpub --target-dir target
+install -Dm755 target/release/gcpub "$HOME/.local/bin/gcpub"
+```
+
+For an extracted release archive, skip the build and use
+`install -Dm755 bin/gcpub "$HOME/.local/bin/gcpub"` from the archive root.
+
+For either manual install, point the user unit at the local binary. Keep
+`$HOME/.local/bin` on your PATH in desktop and SSH sessions. If you have
+an existing custom unit, keep your changes when updating it.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+mkdir -p "$unit_dir"
+sed 's|/usr/local/bin/gcpub|%h/.local/bin/gcpub|' deploy/glacialcast-share.service > "$unit_dir/glacialcast-share.service"
+```
+
+The unmodified unit also works with a system-wide manual installation at
+`/usr/local/bin/gcpub`. Avoid mixing package and manual installations.
+A user unit overrides one supplied by a package.
+
 ## Private browser sharing
 
-Keep `gcpub share` on the LAN or VPN. Use a dedicated HTTPS origin that
-resolves privately to the desktop, with a certificate trusted by the phone.
-Only route the viewer backend. The admin port is separate and changes on
-each service start. Keep the native `gcview --serve` gateway on loopback.
-
-For example, with Caddy as the only proxy on the same trusted desktop,
-replace both ranges with your actual LAN and VPN and bind the site to
-your private interface.
+Give the desktop a dedicated HTTPS name that resolves privately on the LAN
+or VPN. The following example assumes Caddy is the only proxy and runs on
+the same trusted desktop. Replace the hostname, desktop address and client
+ranges. Omit the VPN range for LAN-only access.
 
 ```caddyfile
 desk.example {
     bind 192.168.1.20
+    tls internal
     @allowed remote_ip 192.168.1.0/24 10.80.0.0/24
     handle @allowed {
         reverse_proxy 127.0.0.1:8897
@@ -22,40 +88,46 @@ desk.example {
 }
 ```
 
-Keep [Caddy's forwarded-header defaults](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)
-with no upstream trusted proxies. The publisher checks Host, Origin,
-HTTPS and exactly one literal client address. Use a dedicated origin,
-preserve the Authorization header and allow streaming responses without
-buffering. The viewer backend accepts loopback, private IPv4, shared
-address space and IPv6 unique-local addresses. The proxy must enforce the
-actual network allowlist. Restricting the site only by DNS is insufficient.
+With `tls internal`, each viewing device must trust this Caddy instance's
+private CA. If you already have a certificate trusted by your viewers,
+use your existing TLS configuration instead. Resolve certificate warnings
+before sending an invitation.
 
-### Install the desktop service
+Proxy only the viewer listener. The admin port changes on every service
+start and stays private. Keep [Caddy's forwarded-header defaults](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)
+with no upstream trusted proxies. Preserve Host and Authorization, pass
+streaming responses without buffering and enforce the network allowlist
+at the proxy. The publisher checks the origin, HTTPS and a single client
+address in loopback, private IPv4, shared address space or IPv6 unique-local
+space. Private DNS alone cannot enforce the allowlist.
 
-The `gcpub` package includes `glacialcast-share.service`. If you installed
-the package, skip the build and installation commands below.
+### Start and verify
 
-For a manual installation from a source checkout, build only the publisher.
-The supplied user unit runs `/usr/local/bin/gcpub`. From a release archive,
-skip the build and use `bin/gcpub` in place of `target/release/gcpub`.
+As the desktop user in the graphical session, run the following once.
 
 ```sh
-cargo build --release --locked --bin gcpub
-sudo install -Dm755 target/release/gcpub /usr/local/bin/gcpub
-install -Dm644 deploy/glacialcast-share.service ~/.config/systemd/user/glacialcast-share.service
 systemctl --user daemon-reload
+systemctl --user enable --now glacialcast-share.service
+gcpub share status
+gcpub share ui
 ```
 
-Enable the unit as the desktop user in the graphical session.
+1. Check for `Idle`. In **Viewer address**, enter the exact HTTPS origin
+   served by the proxy, including any nonstandard port.
+2. Open the bare address from a phone on the allowed network. **Invitation
+   required** confirms that the viewer page is reachable without sharing
+   any pixels.
+3. [Select screens and send an invitation](../README.md#share-in-a-browser)
+   or use the [CLI over SSH](../README.md#control-the-service-over-ssh).
+   The setup page stays on the publishing desktop.
+
+If startup fails, check `journalctl --user -u glacialcast-share.service -n 30 --no-pager`.
 For a different backend port, override the unit's `ExecStart` to run
 `gcpub share serve --port PORT` and change the proxy upstream to match.
+For an upgrade, [wait for the current share to finish](release-operations.md#direct-browser-service).
 
-```sh
-systemctl --user enable --now glacialcast-share.service
-```
+### Approval and playback
 
-On first setup, wait for `gcpub share status` to report `Idle`. Use
-`gcpub share ui` on the desktop or the [CLI over SSH](../README.md#control-the-service-over-ssh).
 
 To let LAN invitees join automatically while VPN browsers wait for
 approval, configure the LAN subnet while idle. For the example above,

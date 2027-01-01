@@ -88,32 +88,24 @@ Disconnect a LAN viewer and confirm reopening the link now requires approval
 for its address. Stop, confirm the old link fails, and restart the service.
 It should retain settings, start idle and have no pending requests or history.
 
-## Interactive demo
+## Native interactive demo
 
-In three terminals:
+Follow the [native quick start](native-streaming.md#native-quick-start) to
+start a loopback relay, grant the viewer access and publish a screen. For
+a synthetic source, replace `--capture wayland` with
+`--capture test --width 640 --height 360`. Check the layouts, fullscreen,
+stream switching, retained timeline and return to live.
 
-```sh
-gcrelay --no-config --data-dir /tmp/glacialcast-demo-relay
-gcpub --foreground --no-config --capture test --encoder openh264 \
-  --width 640 --height 360 --ingest-addr 127.0.0.1:8900
-gcview 127.0.0.1:8899
-```
+To test the [local browser gateway](native-streaming.md#viewing-and-playback),
+close the window and use the same viewer state directory. Confirm the page
+plays trusted streams and places the cursor correctly. Requests with a
+different `Host` header must receive 403.
 
-Give the viewer access with
-`gcview --trust "$(gcpub allow "$(gcview --identity)")"`, run as the account
-that runs the publisher. For the browser gateway, close the window, run `gcview 127.0.0.1:8899 --serve
-127.0.0.1:8898` with the same state directory, and confirm the page plays each
-trusted stream, draws the cursor where the pointer is, and that a request with
-another `Host` header receives 403. Exercise layouts
-1/2/4/6, Enter/Escape fullscreen, left/right stream switching, retained slider,
-and return-to-live.
+For a target-host capture check use `--capture wayland`. Verify the chooser,
+screen content, cursor behavior, reconnects and four concurrent streams on
+the actual compositor. Verify the viewer in both Wayland and X11 sessions
+when claiming support for both.
 
-For a target-host capture check, replace `--capture test` with
-`--capture wayland`. Confirm the portal chooser, image content, cursor behavior,
-reconnect behavior, and four concurrent streams on the actual compositor. The
-viewer should be checked in both Wayland and X11 sessions when support for both
-is claimed. These environment-specific observations are not inferred from a
-headless CI run.
 
 ## Security acceptance
 

@@ -1,9 +1,20 @@
 # Compatibility Policy
 
-GlacialCast follows Semantic Versioning beginning with 1.0. Its supported
-compatibility unit is the whole release: `gcpub`, `gcrelay`, and `gcview` use
-the same major and minor version unless a release note explicitly says
-otherwise. Patch releases preserve wire and retained-data compatibility.
+GlacialCast follows Semantic Versioning beginning with 1.0.
+
+## Direct browser sharing
+
+`gcpub share` serves the settings page and player from the same executable.
+Viewers need a [supported browser](support-matrix.md#direct-browser-sharing).
+When upgrading, wait for the share to finish. A restart keeps settings,
+clears playback and invalidates invitations and approvals. Reopen the
+desktop page with `gcpub share ui` and send a new invitation.
+
+## Native streaming
+
+Deploy `gcpub`, `gcrelay` and `gcview` from the same release unless a release
+note explicitly allows mixing major or minor versions.
+Patch releases preserve wire and retained-data compatibility.
 Rolling upgrades across minor or major versions require an explicit release
 note stating that the combination is supported.
 
@@ -18,9 +29,9 @@ misinterpreted:
   associated data, key envelopes, stream descriptors, and codec identifiers.
 - Native identity documents, device keys, known-relay state,
   and publisher/viewer private state each carry an independent version.
-- The relay catalog snapshot and checksummed journal are internal durable
-  formats. A release either reads the preceding format or performs a documented,
-  fail-closed migration/quarantine operation.
+- The relay stores its catalog and history in SQLite. A release either
+  reads the preceding format or documents how it migrates or quarantines
+  incompatible data.
 
 The relay cannot translate encrypted media, cursor payloads, or key envelopes
 because it has no content key and cannot forge publisher signatures.

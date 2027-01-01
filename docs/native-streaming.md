@@ -17,12 +17,20 @@ closed. The relay can delay or drop data, but cannot decrypt or forge a stream.
 
 ## Native quick start
 
+Native publishing needs OpenH264 2.6 (`libopenh264.so.8`). Pass
+`--openh264-library` if the library is outside the standard search paths.
+Both `--encoder auto` and `--encoder openh264` use the software encoder.
+`--encoder vaapi` is unavailable. The `--vaapi-device` option selects the
+DRM render node for GPU readback of Wayland buffers. The native viewer
+includes its decoder. Direct browser sharing uses JPEG and needs no OpenH264.
+
 For a local test, run these commands from the checkout on one desktop.
-Build the workspace and start a relay on loopback. Anyone who can reach
-this relay can see stream names and publish streams.
+Install the [publisher build dependencies](internet-deployment.md#from-a-checkout-or-archive)
+and a C++ compiler for the viewer. Build the workspace and start a relay
+on loopback. Anyone who can reach this relay can see stream names and publish streams.
 
 ```sh
-cargo build --locked --release --workspace
+cargo build --locked --release --workspace --target-dir target
 target/release/gcrelay --no-config --data-dir ./data \
   --publisher-addr 127.0.0.1:8900 --viewer-addr 127.0.0.1:8899
 ```
@@ -83,6 +91,36 @@ Replacing a publisher intentionally requires `gcview --distrust OLD_KEY` and
 then `gcview --trust NEW_KEY`.
 
 ## Native configuration
+
+**The native `gcpub.service` immediately publishes all Niri outputs at
+startup.** Use [`glacialcast-share.service`](../README.md#share-in-a-browser)
+for invitations and an idle start. On other desktops, the portal controls
+the screen selection.
+
+For a packaged native installation, copy the example once as the desktop
+user and set the optional relay pin before starting.
+
+```sh
+install -Dm600 /usr/share/doc/gcpub/client.toml.example "${XDG_CONFIG_HOME:-$HOME/.config}/glacialcast/client.toml"
+```
+
+The unit targets `127.0.0.1:8900`. To use a remote relay or restrict Niri
+to one screen, run `systemctl --user edit gcpub.service`. For one screen,
+set `all_monitors = false` in `client.toml` **and** replace `--all-monitors`
+in the unit. For example, to publish only DP-3 to the local relay, use
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/gcpub --foreground --ingest-addr 127.0.0.1:8900 --capture wayland --monitor-name DP-3
+```
+
+When the relay and screen selection are correct, enable the native service.
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now gcpub.service
+```
 
 The [relay settings](../packaging/server.toml.example) in `relay.toml` default to
 ports 8900/8899 and 100 MiB or 24 hours retained per stream. `[access]` may be
