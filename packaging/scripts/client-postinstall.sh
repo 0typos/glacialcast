@@ -8,7 +8,15 @@ if [ "$1" = "1" ] || { [ "$1" = "configure" ] && [ -z "$2" ]; }; then
     cat <<'NOTE'
 gcpub is installed and not running.
 
-As the user whose screen is to be published, not as root:
+For direct LAN or VPN sharing, configure a local HTTPS reverse proxy to
+127.0.0.1:8897. Run these commands as the desktop user.
+
+  systemctl --user enable --now glacialcast-share.service
+  gcpub share ui
+
+The service starts idle. See /usr/share/doc/gcpub/share.toml.example.
+
+For native relay publishing, run these steps as the desktop user.
 
   1. mkdir -p ~/.config/glacialcast && cp \
        /usr/share/doc/gcpub/client.toml.example \

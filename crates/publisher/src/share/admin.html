@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GlacialCast · Screen sharing</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body class="admin">
+  <header class="bar">
+    <div class="brand"><svg viewBox="0 0 32 28" aria-hidden="true"><path fill="currentColor" d="M0 26 14 2l6 10-4 7-3-5-7 12zM11 26l11-18 10 18h-7l-3-6-4 6z"/></svg>GlacialCast</div>
+    <span class="muted">Desktop controls</span>
+  </header>
+  <main>
+    <div class="row title"><h1>Screen sharing</h1><span id="state" role="status">Connecting…</span></div>
+    <div class="panels">
+      <section>
+        <h2>Screen settings</h2>
+        <form id="settings">
+          <fieldset id="fields" disabled>
+            <div class="fields">
+              <label>Viewer address<input id="origin" type="url" placeholder="https://desk.example" required autocomplete="off"></label>
+              <label>FPS<input id="fps" type="number" step="any" min="0.5" max="15" value="1" required></label>
+            </div>
+            <div><span id="choose">Screens</span><div id="outputs" role="group" aria-labelledby="choose"></div></div>
+            <label>Auto-approve on LAN<input id="lan" placeholder="Off" autocomplete="off" spellcheck="false"></label>
+          </fieldset>
+          <p id="explain" class="muted"></p>
+          <div class="row actions">
+            <button id="save" type="submit" disabled>Save settings</button>
+            <button id="toggle" class="primary" type="button" disabled>Start sharing</button>
+          </div>
+        </form>
+      </section>
+      <section>
+        <h2>Viewer access</h2>
+        <p id="empty" class="muted">Start sharing to create a private invitation.</p>
+        <div id="invitation" hidden>
+          <div class="row"><span id="address"></span><button id="copy">Copy link</button></div>
+          <p class="muted">Anyone admitted can rewind the current share, including time before they joined.</p>
+          <div id="viewers" aria-live="polite"></div>
+        </div>
+      </section>
+    </div>
+    <p id="notice" role="status"></p>
+    <p id="error" role="alert"></p>
+  </main>
+</body>
+</html>

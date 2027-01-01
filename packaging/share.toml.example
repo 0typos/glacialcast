@@ -1,0 +1,16 @@
+# The desktop service writes $XDG_STATE_HOME/glacialcast-share/settings.toml
+# (default ~/.local/state/glacialcast-share/settings.toml) with mode 0600.
+# Configure an idle service with gcpub share ui or gcpub share set.
+# gcpub share serve --port 8897 binds the viewer proxy backend on 127.0.0.1.
+origin = "https://desk.example"
+
+# --all-monitors saves names at configuration time. --monitor-name DP-1
+# can be repeated. On portal desktops use --portal and an empty list.
+outputs = ["DP-1", "DP-3"]
+
+# Changed pictures per second per screen, 0.5 through 15.
+fps = 1.0
+
+# Optional. Omit for manual approval or pass --auto-approve off.
+# Only valid invitations from this private IPv4 subnet join automatically.
+# auto_approve = "192.168.1.0/24"

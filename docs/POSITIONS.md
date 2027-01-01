@@ -1,0 +1,41 @@
+# Positions
+
+| id | position | confidence | revisions | last challenged | evidence |
+|----|----------|------------|-----------|-----------------|----------|
+| P1 | Start idle at login. Share selected screens by invitation. Auto-approve the configured LAN. Follow keyboard focus until pinned. All admitted viewers can rewind the current share. | firm | 4 | 2027-01-01 | [P1 eye test](#p1-eye-test) |
+
+## P1 eye test
+
+The user service starts idle. Only the viewer listener is behind the local
+HTTPS proxy. Each browser needs the current invitation. Browsers on the
+configured LAN join immediately. Other allowed viewers display a code to
+match with the presenter. The desktop page and CLI control the same service.
+Settings persist. Invitations, approvals and pictures last only for the share.
+The publisher retains changes in memory with a byte budget and no fixed time limit. A browser joining
+at 10:20 can replay from 10:00 if the share and retained history go back
+that far. Stop clears the whole window. There is no relay or disk recording.
+
+| From the desktop with `gcpub share ui` | From a terminal or SSH |
+|---|---|
+| Save the viewer address, selected outputs and picture rate | `gcpub share set --origin https://desk.example --all-monitors --fps 1` |
+| Auto-approve a LAN | `gcpub share set --auto-approve 192.168.1.0/24` |
+| Start sharing and copy the link | `gcpub share start` |
+| Check requests and approved browsers | `gcpub share status` |
+| Approve a matching code | `gcpub share approve 438152` |
+| Disconnect one browser | `gcpub share revoke 438152` |
+| End the session for everyone | `gcpub share stop` |
+
+| Action | Follow | Pinned to DP-3 |
+|---|---|---|
+| Niri moves keyboard focus to DP-1 | Show DP-1 | Keep DP-3 visible and mark DP-1 active |
+| The pointer moves on DP-3 | Keep DP-1 visible | Move the pointer over the last picture of DP-3 |
+| The viewer selects Follow | Keep DP-1 visible | Switch to DP-1 |
+
+The viewer starts in Follow. A fixed overview makes every display smaller,
+especially with a landscape display between two portrait displays.
+
+On a virtual Wayland display with a moving pointer and a 1 fps picture,
+the existing publisher delivered one position per second to the gateway.
+Two loopback trials with a separate pointer response each delivered about
+59.5 positions per second while image requests waited 850 ms. This measures
+receipt, before browser rendering.

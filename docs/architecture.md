@@ -2,8 +2,8 @@
 
 ## Product contract
 
-GlacialCast is a low-bandwidth, end-to-end-encrypted Wayland screen viewer. It
-ships three native Linux programs:
+GlacialCast supports direct browser sharing and native encrypted streaming.
+It ships three Linux programs.
 
 - `gcpub` captures and publishes screens and authorizes viewer devices;
 - `gcrelay` stores and forwards opaque encrypted streams;
@@ -12,8 +12,8 @@ ships three native Linux programs:
 The first native release is video-only and view-only. It targets Wayland first,
 supports X11 viewing where the host stack permits it, and carries H.264 Annex-B
 access units. Audio, remote input, portable/offline playback, relay clustering,
-and federation are outside the 1.0 contract. Browser viewing exists only through
-the viewer's local gateway, described below, and is experimental.
+and federation are outside the 1.0 contract. The native viewer's loopback
+gateway and direct browser sharing have different trust boundaries.
 
 The publisher uses the XDG Desktop Portal and PipeWire, samples changed video
 at a low rate, encodes H.264, and publishes cursor changes with the next
@@ -21,7 +21,46 @@ encoded frame and the full cursor state with each key group's first frame. The
 relay keeps history bounded by age and bytes. A native
 viewer can seek through retained history and return to live playback.
 
-## Trust model
+## Direct browser service
+
+`gcpub share serve` starts idle with the graphical session. The desktop
+page and CLI send the same bounded commands to a random loopback port using
+a per-process token from a private runtime file. Only settings persist.
+Start freezes the selection and waits for pictures from all sources. Stop,
+source loss and service restart end the invitation and all viewer grants.
+Only the viewer listener is reachable through the local HTTPS proxy.
+
+Each selected output has one PipeWire capture. A single portal selection
+can grant multiple outputs. Each capture opens its own PipeWire connection
+under that grant. A paused source can resume, but removing a selected node
+ends capture and invalidates access to replay.
+
+Cursor metadata is consumed immediately. A loop timer copies the latest
+usable picture even if no new damage arrives, releasing superseded leases
+without copying pixels.
+The first picture is immediate. Subsequent pictures default to 1 fps
+(0.5–15 configurable), fit within 2560 pixels per edge and use JPEG.
+Identical encoded pictures reuse the last revision. Niri workspace events
+select the active shared connector. A different desktop uses the portal
+and viewers can select screens manually.
+
+A browser opens an authenticated streaming POST. Its response carries
+newline-delimited JSON for admission, focus, picture revisions, pointer
+coordinates and shape changes. The browser fetches only the selected
+picture on a separate request. A blocked image decode never blocks pointer
+delivery. Each admitted connection has its own bearer grant bound to the
+proxy-reported address. Authorization is rechecked on picture and seek
+requests. Closing the response drops the grant.
+
+The current share owns one monotonic timeline. Unchanged screens, JPEGs
+and cursor bitmaps are shared across snapshots. At an estimated 1 GiB
+history budget, the oldest changes are discarded while the newest state
+remains available. There is no age cutoff or media file. A paused or
+delayed playhead clamps to the retained interval. Requests for evicted
+picture revisions fail. Playback includes recorded focus and cursor changes.
+Each browser's pin remains local.
+
+## Native trust model
 
 The relay is an untrusted store-and-forward peer. It may be malicious: it can
 observe metadata, delay, drop, replay, reorder, or invent relay messages. It

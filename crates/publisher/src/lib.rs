@@ -32,11 +32,13 @@ use pw::{properties::properties, spa};
 use serde::Deserialize;
 use std::os::fd::BorrowedFd;
 use std::{
+    cell::RefCell,
     io::{IsTerminal, Read, Write},
     os::fd::{FromRawFd, OwnedFd, RawFd},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::PathBuf,
     ptr,
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -54,6 +56,7 @@ mod egl_readback;
 mod encoder;
 mod native_admin;
 mod native_publish;
+mod share;
 
 use egl_readback::{DmaBufPlane, EglReadback, ReadbackLayout};
 use encoder::{
@@ -109,7 +112,7 @@ struct CaptureSource {
 }
 
 #[derive(Debug, Parser)]
-#[command(version)]
+#[command(version, after_help = "Direct browser sharing: gcpub share --help")]
 struct Args {
     /// Configuration file. Without it the standard locations are searched:
     /// `$XDG_CONFIG_HOME/glacialcast/client.toml`, `/etc/glacialcast/client.toml`,
@@ -302,6 +305,9 @@ impl PortalCursorMode {
 /// daemon-management action, clean shutdown, or a fatal configuration,
 /// capture, encoding, or transport error.
 pub fn run() -> Result<()> {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "share") {
+        return share::run();
+    }
     if native_admin::is_admin_command() {
         return native_admin::run();
     }
@@ -1569,7 +1575,7 @@ impl NativePipewireCapture {
             height: capture.height,
             target_width,
             target_height,
-            remote: capture.remote.try_clone()?,
+            remote: capture.remote,
             fps,
             cursor_hz,
             require_cursor_metadata,
@@ -2381,15 +2387,6 @@ enum PipewireRemote {
     Default,
 }
 
-impl PipewireRemote {
-    fn try_clone(&self) -> Result<Self> {
-        match self {
-            Self::PortalFd(fd) => Ok(Self::PortalFd(fd.try_clone()?)),
-            Self::Default => Ok(Self::Default),
-        }
-    }
-}
-
 enum ScreenCastSession {
     /// A portal grant. One dialog can approve several outputs, so the session
     /// is shared by every capture taken from it and closes when the last one
@@ -2405,8 +2402,7 @@ enum ScreenCastSession {
 /// A live XDG ScreenCast grant.
 struct PortalSession {
     _connection: Connection,
-    _session_handle: OwnedObjectPath,
-    _fd: OwnedFd,
+    handle: OwnedObjectPath,
 }
 
 async fn open_screencast_capture(
@@ -2726,8 +2722,8 @@ async fn open_screencast_portal(
 
 /// Opens one XDG ScreenCast grant and returns a capture per approved output.
 ///
-/// The portal dialog approves the whole selection at once, so several outputs
-/// share a single session and a single PipeWire remote. When `restore_token` is
+/// The portal dialog approves the whole selection at once. Each PipeWire core
+/// opens its own connection under the same session. When `restore_token` is
 /// set the portal may skip the dialog entirely; a stale or rejected token
 /// simply falls back to prompting, which is why it is passed as a hint rather
 /// than required to succeed.
@@ -2870,16 +2866,6 @@ async fn open_screencast_portal_sources(
         bail!("portal returned no PipeWire streams");
     }
 
-    let fd: ZbusOwnedFd = proxy
-        .call(
-            "OpenPipeWireRemote",
-            &(
-                session_handle.clone(),
-                std::collections::HashMap::<&str, Variant<'_>>::new(),
-            ),
-        )
-        .await?;
-    let fd = OwnedFd::from(fd);
     let cursor_description = match cursor_mode {
         PORTAL_CURSOR_EMBEDDED => "embedded cursor requested",
         PORTAL_CURSOR_METADATA => "cursor metadata requested",
@@ -2887,12 +2873,22 @@ async fn open_screencast_portal_sources(
     };
 
     let session = Arc::new(PortalSession {
-        _fd: fd.try_clone()?,
         _connection: connection,
-        _session_handle: session_handle,
+        handle: session_handle,
     });
     let mut captures = Vec::with_capacity(streams.len());
     for (node_id, props) in streams {
+        // Duplicating a connected socket would let independent PipeWire
+        // cores consume each other's messages and object IDs.
+        let fd: ZbusOwnedFd = proxy
+            .call(
+                "OpenPipeWireRemote",
+                &(
+                    &session.handle,
+                    std::collections::HashMap::<&str, Variant<'_>>::new(),
+                ),
+            )
+            .await?;
         let prop_summary = portal_prop_summary(&props);
         let (width, height) = props
             .get("size")
@@ -2913,7 +2909,7 @@ async fn open_screencast_portal_sources(
             width,
             height,
             backend: ScreenCastBackend::Portal,
-            remote: PipewireRemote::PortalFd(fd.try_clone()?),
+            remote: PipewireRemote::PortalFd(fd.into()),
             session: ScreenCastSession::Portal(Arc::clone(&session)),
         });
     }
@@ -3110,6 +3106,18 @@ fn start_pipewire_video_thread(
     Ok(stop)
 }
 
+// A paused source can resume or disconnect. A disconnected source will
+// never wake picture consumers again, regardless of the preceding state.
+fn pipewire_stream_failure(state: pw::stream::StreamState) -> Option<String> {
+    use pw::stream::StreamState;
+
+    match state {
+        StreamState::Error(error) => Some(error),
+        StreamState::Unconnected => Some("PipeWire stream disconnected".into()),
+        StreamState::Connecting | StreamState::Paused | StreamState::Streaming => None,
+    }
+}
+
 fn run_pipewire_loop(
     config: PipewireThreadConfig,
     latest: watch::Sender<Option<RawFrame>>,
@@ -3132,17 +3140,18 @@ fn run_pipewire_loop(
     let use_target_object = matches!(&remote, PipewireRemote::PortalFd(_));
     pw::init();
 
-    let mainloop = pw::main_loop::MainLoopBox::new(None)?;
-    let context = pw::context::ContextBox::new(mainloop.loop_(), None)?;
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = match remote {
-        PipewireRemote::PortalFd(fd) => context.connect_fd(fd, None)?,
-        PipewireRemote::Default => context.connect(None)?,
+        PipewireRemote::PortalFd(fd) => context.connect_fd_rc(fd, None)?,
+        PipewireRemote::Default => context.connect_rc(None)?,
     };
     let portal_target = discover_portal_target_object(&mainloop, &core, node_id)?;
     let mainloop_ptr = mainloop.as_raw_ptr() as usize;
     let _published_mainloop =
         PublishedPipewireMainloop::new(mainloop_ptr_out.clone(), mainloop_ptr);
-    let data = PipewireUserData {
+    let interval = Duration::from_secs_f64(1.0 / fps.clamp(0.5, 15.0));
+    let data = Rc::new(RefCell::new(PipewireUserData {
         target_width,
         target_height,
         format: Default::default(),
@@ -3151,9 +3160,8 @@ fn run_pipewire_loop(
         error: pipewire_error,
         expected_width: width,
         expected_height: height,
-        min_frame_interval: Duration::from_secs_f64(1.0 / fps.clamp(0.5, 15.0)),
         require_cursor_metadata,
-        next_frame_due: None,
+        pending: None,
         last_cursor_state: None,
         cursor_meta_missing_since: None,
         cursor_meta_verified: false,
@@ -3164,7 +3172,7 @@ fn run_pipewire_loop(
         rate_meter: CaptureRateMeter::new(Instant::now()),
         serial: 0,
         cursor_serial: 0,
-    };
+    }));
 
     let mut stream_properties = properties! {
             *pw::keys::MEDIA_TYPE => "Video",
@@ -3174,29 +3182,27 @@ fn run_pipewire_loop(
     if use_target_object && let Some(target_object) = &portal_target.target_object {
         stream_properties.insert("target.object", target_object.clone());
     }
-    let stream = pw::stream::StreamBox::new(&core, "glacialcast-screen", stream_properties)?;
+    let stream = pw::stream::StreamRc::new(core, "glacialcast-screen", stream_properties)?;
 
     let _listener = stream
-        .add_local_listener_with_user_data(data)
-        .state_changed(|_, user_data, old, new| {
+        .add_local_listener_with_user_data(data.clone())
+        .state_changed(|_, data, old, new| {
+            let user_data = &*data.borrow();
             info!(?old, ?new, "PipeWire stream state changed");
-            if let pw::stream::StreamState::Error(error) = new {
+            if let Some(error) = pipewire_stream_failure(new) {
                 record_pipewire_error(user_data, error);
-            } else if matches!(old, pw::stream::StreamState::Streaming)
-                && matches!(new, pw::stream::StreamState::Unconnected)
-            {
-                // Silence no longer fails a stream, so a lost source must be reported here.
-                record_pipewire_error(user_data, "PipeWire stream disconnected".to_string());
             }
         })
-        .param_changed(move |stream, user_data, id, param| {
-            let Some(param) = param else {
-                return;
-            };
+        .param_changed(move |stream, data, id, param| {
             if id != pw::spa::param::ParamType::Format.as_raw() {
                 return;
             }
 
+            let user_data = &mut *data.borrow_mut();
+            drop(user_data.take_pending(stream));
+            let Some(param) = param else {
+                return;
+            };
             let Ok((media_type, media_subtype)) = pw::spa::param::format_utils::parse_format(param)
             else {
                 return;
@@ -3261,7 +3267,14 @@ fn run_pipewire_loop(
                 "negotiated PipeWire video format"
             );
         })
-        .process(move |stream, user_data| {
+        .remove_buffer(|_, data, removed| {
+            let mut data = data.borrow_mut();
+            if data.pending == Some(removed) {
+                data.pending = None;
+            }
+        })
+        .process(move |stream, data| {
+            let user_data = &mut *data.borrow_mut();
             let Some(mut buffer) = DequeuedPipewireBuffer::dequeue(stream) else {
                 return;
             };
@@ -3277,199 +3290,23 @@ fn run_pipewire_loop(
             ) {
                 return;
             }
-            let datas = buffer.datas_mut();
-            if datas.is_empty() {
+
+            // A cursor-only buffer can point at old or uninitialized pixels.
+            // It must never replace the last complete damage update.
+            let Some(data) = buffer.datas_mut().first() else { return };
+            let chunk = data.chunk();
+            if !has_picture(data.type_(), chunk.stride(), chunk.size(), chunk.as_raw().flags) {
                 return;
             }
-            let data = &mut datas[0];
-            let Some(format) = raw_frame_format_for_video_format(user_data.format.format()) else {
-                warn!(
-                    format = ?user_data.format.format(),
-                    "unsupported PipeWire video format"
-                );
-                return;
-            };
-            let (offset, chunk_size, stride) = {
-                let chunk = data.chunk();
-                if chunk.stride() <= 0 {
-                    return;
-                }
-                (
-                    chunk.offset() as usize,
-                    chunk.size() as usize,
-                    chunk.stride() as usize,
-                )
-            };
-            let size = if chunk_size == 0 {
-                let Some(size) = expected_frame_size_from_stride(
-                    format,
-                    stride,
-                    video_size.width,
-                    video_size.height,
-                ) else {
-                    return;
-                };
-                size
-            } else {
-                chunk_size
-            };
-            let data_type = data.type_();
-            let data_flags = data.flags();
-            let fd = data.fd();
-            let map_offset = data.as_raw().mapoffset as usize;
-            let modifier = user_data.format.modifier();
-            let needs_gpu_readback = dmabuf_requires_gpu_readback(
-                data_type == spa::buffer::DataType::DmaBuf,
-                data_is_mappable(data),
-                modifier,
-            );
-            let now = Instant::now();
-            let Some(next_frame_due) =
-                next_frame_due(user_data.next_frame_due, now, user_data.min_frame_interval)
-            else {
-                return;
-            };
-            user_data.next_frame_due = Some(next_frame_due);
 
-            let (frame_data, frame_stride, frame_format, frame_width, frame_height) =
-                if needs_gpu_readback {
-                let Some(fd_offset) = map_offset.checked_add(offset) else {
-                    return;
-                };
-                // Shrinking on the GPU means glReadPixels only transfers the
-                // pixels that survive scaling. The driver may decline, in which
-                // case the readback comes back at source size and the CPU path
-                // scales it exactly as before.
-                let (target_width, target_height) = fit_even_dimensions(
-                    video_size.width,
-                    video_size.height,
-                    user_data.target_width,
-                    user_data.target_height,
-                );
-                match user_data.gpu_readback.copy_dmabuf_scaled(
-                    fd,
-                    fd_offset,
-                    video_size.width,
-                    video_size.height,
-                    stride,
-                    user_data.format.format(),
-                    modifier,
-                    target_width,
-                    target_height,
-                ) {
-                    Ok(readback) => {
-                        if !user_data.unmapped_buffer_logged {
-                            user_data.unmapped_buffer_logged = true;
-                            info!(
-                                ?data_type,
-                                ?data_flags,
-                                fd,
-                                map_offset,
-                                offset,
-                                source_stride = stride,
-                                mapped_stride = readback.stride,
-                                readback_format = ?readback.format,
-                                readback_path = readback.path,
-                                modifier,
-                                "copied PipeWire DMA-BUF through driver-backed GPU readback"
-                            );
-                        }
-                        (
-                            readback.data,
-                            readback.stride,
-                            readback.format,
-                            readback.width,
-                            readback.height,
-                        )
-                    }
-                    Err(err) => {
-                        let message = format!(
-                            "PipeWire DMA-BUF requires GPU readback, but no driver path produced linear pixels for node {node_id}: {err:#}"
-                        );
-                        warn!(
-                            ?data_type,
-                            ?data_flags,
-                            fd,
-                            map_offset,
-                            offset,
-                            size,
-                            chunk_size,
-                            stride,
-                            modifier,
-                            %message
-                        );
-                        record_pipewire_error(user_data, message);
-                        return;
-                    }
-                }
+            // Capture the initial picture immediately. Keep just the newest
+            // subsequent lease until the tick, even if damage then stops.
+            drop(user_data.take_pending(stream));
+            if user_data.serial == 0 {
+                copy_pipewire_frame(user_data, buffer, node_id);
             } else {
-                let frame_data = match data.data() {
-                    Some(bytes) => {
-                        if offset.saturating_add(size) > bytes.len() {
-                            return;
-                        }
-                        bytes[offset..offset + size].to_vec()
-                    }
-                    None => {
-                    let Some(fd_offset) = map_offset.checked_add(offset) else {
-                        return;
-                    };
-                    let Some(mapped) =
-                        mmap_fd_slice(fd, fd_offset, size, false)
-                    else {
-                        let message = format!(
-                            "PipeWire delivered an fd buffer that could not be read from CPU memory for node {node_id}"
-                        );
-                        warn!(
-                            ?data_type,
-                            ?data_flags,
-                            fd,
-                            map_offset,
-                            offset,
-                            size,
-                            chunk_size,
-                            stride,
-                            modifier = user_data.format.modifier(),
-                            %message
-                        );
-                        record_pipewire_error(user_data, message);
-                        return;
-                    };
-                    if !user_data.unmapped_buffer_logged {
-                        user_data.unmapped_buffer_logged = true;
-                        info!(
-                            ?data_type,
-                            ?data_flags,
-                            fd,
-                            map_offset,
-                            offset,
-                            size,
-                            stride,
-                            mappable = data_is_mappable(data),
-                            "PipeWire delivered an unmapped fd buffer; copied it with mmap"
-                        );
-                    }
-                    mapped
-                    }
-                };
-                (
-                    frame_data,
-                    stride,
-                    format,
-                    video_size.width,
-                    video_size.height,
-                )
-            };
-            user_data.serial = user_data.serial.wrapping_add(1);
-            let frame = RawFrame {
-                serial: user_data.serial,
-                width: frame_width,
-                height: frame_height,
-                stride: frame_stride,
-                format: frame_format,
-                data: frame_data,
-            };
-            let _ = user_data.latest.send(Some(frame));
+                user_data.pending = Some(buffer.defer_queue());
+            }
         })
         .register()?;
 
@@ -3499,7 +3336,11 @@ fn run_pipewire_loop(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let stream_flags = pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS;
+    // Losing the selected output must end capture. A reconnectable node
+    // otherwise just pauses, leaving the invitation and history available.
+    let stream_flags = pw::stream::StreamFlags::AUTOCONNECT
+        | pw::stream::StreamFlags::MAP_BUFFERS
+        | pw::stream::StreamFlags::DONT_RECONNECT;
     info!(
         ?stream_flags,
         node_id,
@@ -3520,8 +3361,231 @@ fn run_pipewire_loop(
         &mut params,
     )?;
 
+    let sample = data.clone();
+    let source = stream.clone();
+    let timer = mainloop.loop_().add_timer(move |_| {
+        let mut data = sample.borrow_mut();
+        if let Some(buffer) = data.take_pending(&source) {
+            copy_pipewire_frame(&mut data, buffer, node_id);
+        }
+    });
+    timer
+        .update_timer(Some(interval), Some(interval))
+        .into_result()?;
     mainloop.run();
+    drop(data.borrow_mut().take_pending(&stream));
     Ok(())
+}
+
+/// A DMA-BUF can describe its layout with stride and format alone. For
+/// mapped memory, zero bytes means that only metadata changed.
+fn has_picture(kind: spa::buffer::DataType, stride: i32, size: u32, flags: i32) -> bool {
+    let unusable = spa::sys::SPA_CHUNK_FLAG_CORRUPTED | spa::sys::SPA_CHUNK_FLAG_EMPTY;
+    stride > 0
+        && flags as u32 & unusable == 0
+        && (size > 0 || kind == spa::buffer::DataType::DmaBuf)
+}
+
+impl PipewireUserData {
+    /// Restore the one unqueued lease on this stream's main loop. Removal
+    /// invalidates it and format changes return it before negotiation.
+    fn take_pending<'s>(
+        &mut self,
+        stream: &'s pw::stream::Stream,
+    ) -> Option<DequeuedPipewireBuffer<'s>> {
+        self.pending
+            .take()
+            .map(|buffer| DequeuedPipewireBuffer { stream, buffer })
+    }
+}
+
+/// Copy a sampled picture while its PipeWire lease is still held.
+fn copy_pipewire_frame(
+    user_data: &mut PipewireUserData,
+    mut buffer: DequeuedPipewireBuffer<'_>,
+    node_id: u32,
+) {
+    let video_size = user_data.format.size();
+    let datas = buffer.datas_mut();
+    if datas.is_empty() {
+        return;
+    }
+    let data = &mut datas[0];
+    let Some(format) = raw_frame_format_for_video_format(user_data.format.format()) else {
+        warn!(
+            format = ?user_data.format.format(),
+            "unsupported PipeWire video format"
+        );
+        return;
+    };
+    let (offset, chunk_size, stride) = {
+        let chunk = data.chunk();
+        if chunk.stride() <= 0 {
+            return;
+        }
+        (
+            chunk.offset() as usize,
+            chunk.size() as usize,
+            chunk.stride() as usize,
+        )
+    };
+    let size = if chunk_size == 0 {
+        let Some(size) =
+            expected_frame_size_from_stride(format, stride, video_size.width, video_size.height)
+        else {
+            return;
+        };
+        size
+    } else {
+        chunk_size
+    };
+    let data_type = data.type_();
+    let data_flags = data.flags();
+    let fd = data.fd();
+    let map_offset = data.as_raw().mapoffset as usize;
+    let modifier = user_data.format.modifier();
+    let needs_gpu_readback = dmabuf_requires_gpu_readback(
+        data_type == spa::buffer::DataType::DmaBuf,
+        data_is_mappable(data),
+        modifier,
+    );
+    let (frame_data, frame_stride, frame_format, frame_width, frame_height) = if needs_gpu_readback
+    {
+        let Some(fd_offset) = map_offset.checked_add(offset) else {
+            return;
+        };
+        // Shrinking on the GPU means glReadPixels only transfers the
+        // pixels that survive scaling. The driver may decline, in which
+        // case the readback comes back at source size and the CPU path
+        // scales it exactly as before.
+        let (target_width, target_height) = fit_even_dimensions(
+            video_size.width,
+            video_size.height,
+            user_data.target_width,
+            user_data.target_height,
+        );
+        match user_data.gpu_readback.copy_dmabuf_scaled(
+            fd,
+            fd_offset,
+            video_size.width,
+            video_size.height,
+            stride,
+            user_data.format.format(),
+            modifier,
+            target_width,
+            target_height,
+        ) {
+            Ok(readback) => {
+                if !user_data.unmapped_buffer_logged {
+                    user_data.unmapped_buffer_logged = true;
+                    info!(
+                        ?data_type,
+                        ?data_flags,
+                        fd,
+                        map_offset,
+                        offset,
+                        source_stride = stride,
+                        mapped_stride = readback.stride,
+                        readback_format = ?readback.format,
+                        readback_path = readback.path,
+                        modifier,
+                        "copied PipeWire DMA-BUF through driver-backed GPU readback"
+                    );
+                }
+                (
+                    readback.data,
+                    readback.stride,
+                    readback.format,
+                    readback.width,
+                    readback.height,
+                )
+            }
+            Err(err) => {
+                let message = format!(
+                    "PipeWire DMA-BUF requires GPU readback, but no driver path produced linear pixels for node {node_id}: {err:#}"
+                );
+                warn!(
+                    ?data_type,
+                    ?data_flags,
+                    fd,
+                    map_offset,
+                    offset,
+                    size,
+                    chunk_size,
+                    stride,
+                    modifier,
+                    %message
+                );
+                record_pipewire_error(user_data, message);
+                return;
+            }
+        }
+    } else {
+        let frame_data = match data.data() {
+            Some(bytes) => {
+                if offset.saturating_add(size) > bytes.len() {
+                    return;
+                }
+                bytes[offset..offset + size].to_vec()
+            }
+            None => {
+                let Some(fd_offset) = map_offset.checked_add(offset) else {
+                    return;
+                };
+                let Some(mapped) = mmap_fd_slice(fd, fd_offset, size, false) else {
+                    let message = format!(
+                        "PipeWire delivered an fd buffer that could not be read from CPU memory for node {node_id}"
+                    );
+                    warn!(
+                        ?data_type,
+                        ?data_flags,
+                        fd,
+                        map_offset,
+                        offset,
+                        size,
+                        chunk_size,
+                        stride,
+                        modifier = user_data.format.modifier(),
+                        %message
+                    );
+                    record_pipewire_error(user_data, message);
+                    return;
+                };
+                if !user_data.unmapped_buffer_logged {
+                    user_data.unmapped_buffer_logged = true;
+                    info!(
+                        ?data_type,
+                        ?data_flags,
+                        fd,
+                        map_offset,
+                        offset,
+                        size,
+                        stride,
+                        mappable = data_is_mappable(data),
+                        "PipeWire delivered an unmapped fd buffer; copied it with mmap"
+                    );
+                }
+                mapped
+            }
+        };
+        (
+            frame_data,
+            stride,
+            format,
+            video_size.width,
+            video_size.height,
+        )
+    };
+    user_data.serial = user_data.serial.wrapping_add(1);
+    let frame = RawFrame {
+        serial: user_data.serial,
+        width: frame_width,
+        height: frame_height,
+        stride: frame_stride,
+        format: frame_format,
+        data: frame_data,
+    };
+    let _ = user_data.latest.send(Some(frame));
 }
 
 fn run_pipewire_video_loop(
@@ -4928,19 +4992,8 @@ fn discover_portal_target_object(
     let nodes = visible_nodes
         .lock()
         .expect("PipeWire node list mutex poisoned");
-    let selected = nodes
-        .iter()
-        .find(|node| node.id == node_id)
-        .or_else(|| (nodes.len() == 1).then_some(&nodes[0]))
-        .cloned();
+    let selected = requested_pipewire_node(&nodes, node_id)?.clone();
     drop(nodes);
-    let Some(selected) = selected else {
-        warn!(
-            node_id,
-            "portal PipeWire remote did not expose the returned node id"
-        );
-        return Ok(PipewirePortalTarget::default());
-    };
     let target = prop_value(&selected.props, "object.serial")
         .or_else(|| prop_value(&selected.props, "node.name"))
         .or_else(|| prop_value(&selected.props, "object.path"))
@@ -4958,7 +5011,6 @@ fn discover_portal_target_object(
     })
 }
 
-#[derive(Default)]
 struct PipewirePortalTarget {
     target_object: Option<String>,
     enum_format_pods: Vec<Vec<u8>>,
@@ -4970,6 +5022,18 @@ struct PipewireNodeGlobal {
     permissions: pw::permissions::PermissionFlags,
     version: u32,
     props: Vec<(String, String)>,
+}
+
+// An output may disappear between selection and discovery. Even a single
+// remaining node can be a different screen from the one requested.
+fn requested_pipewire_node(
+    nodes: &[PipewireNodeGlobal],
+    node_id: u32,
+) -> Result<&PipewireNodeGlobal> {
+    nodes
+        .iter()
+        .find(|node| node.id == node_id)
+        .with_context(|| format!("selected PipeWire node {node_id} is unavailable"))
 }
 
 fn enumerate_node_enum_formats(
@@ -5186,9 +5250,8 @@ struct PipewireUserData {
     error: Arc<Mutex<Option<String>>>,
     expected_width: u32,
     expected_height: u32,
-    min_frame_interval: Duration,
     require_cursor_metadata: bool,
-    next_frame_due: Option<Instant>,
+    pending: Option<*mut pw::sys::pw_buffer>,
     last_cursor_state: Option<PipewireCursorState>,
     cursor_meta_missing_since: Option<Instant>,
     cursor_meta_verified: bool,
@@ -5658,6 +5721,62 @@ mod tests {
             "PipeWire buffer does not include SPA_META_Cursor while --require-cursor-metadata is set"
         );
         assert!(is_fatal_publisher_error(&err));
+    }
+
+    #[test]
+    fn a_missing_pipewire_output_never_falls_back_to_another_screen() {
+        let node = |id| PipewireNodeGlobal {
+            id,
+            permissions: pw::permissions::PermissionFlags::empty(),
+            version: 0,
+            props: vec![],
+        };
+        assert!(requested_pipewire_node(&[], 17).is_err());
+        assert!(requested_pipewire_node(&[node(32)], 17).is_err());
+        assert_eq!(
+            requested_pipewire_node(&[node(32), node(17)], 17)
+                .unwrap()
+                .id,
+            17
+        );
+    }
+
+    #[test]
+    fn pipewire_disconnect_ends_capture_even_after_a_pause() {
+        use pw::stream::StreamState::*;
+
+        for states in [
+            vec![Connecting, Paused, Streaming, Unconnected],
+            vec![Streaming, Paused, Unconnected],
+            vec![Streaming, Paused, Streaming, Unconnected],
+        ] {
+            let mut failures = states.into_iter().map(pipewire_stream_failure);
+            assert_eq!(
+                failures.next_back().flatten().as_deref(),
+                Some("PipeWire stream disconnected")
+            );
+            assert!(failures.all(|failure| failure.is_none()));
+        }
+        assert_eq!(
+            pipewire_stream_failure(Error("lost".into())).as_deref(),
+            Some("lost")
+        );
+    }
+
+    #[test]
+    fn a_cursor_only_buffer_cannot_replace_the_last_picture() {
+        use spa::buffer::DataType;
+
+        assert!(has_picture(DataType::MemFd, 128, 4096, 0));
+        assert!(!has_picture(DataType::MemFd, 128, 0, 0));
+        assert!(!has_picture(DataType::MemPtr, 0, 4096, 0));
+        assert!(has_picture(DataType::DmaBuf, 128, 0, 0));
+        for flag in [
+            spa::sys::SPA_CHUNK_FLAG_CORRUPTED,
+            spa::sys::SPA_CHUNK_FLAG_EMPTY,
+        ] {
+            assert!(!has_picture(DataType::DmaBuf, 128, 4096, flag as i32));
+        }
     }
 
     #[test]

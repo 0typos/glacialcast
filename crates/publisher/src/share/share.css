@@ -1,0 +1,107 @@
+* { box-sizing:border-box }
+:root {
+  color-scheme:dark;
+  --bg:#0c1118; --panel:#131c26; --field:#0c141e; --line:#2a3948;
+  --fg:#edf5fa; --muted:#9baec0; --cyan:#5de0ef; --ink:#05212a;
+  --tint:#12353f; --yellow:#ffcf69; --pink:#ff87a7;
+  font:14px/1.5 system-ui,sans-serif; font-variant-numeric:tabular-nums;
+}
+[hidden] { display:none!important }
+body { margin:0; background:var(--bg); color:var(--fg) }
+button,input { color:inherit; font:inherit; min-width:0; accent-color:var(--cyan) }
+button,input:not([type=range],[type=checkbox]) {
+  background:var(--field); border:1px solid var(--line); border-radius:7px; padding:8px 12px;
+}
+button { font-weight:560; font-size:13px; cursor:pointer; min-height:39px; white-space:nowrap }
+button:enabled:hover { border-color:var(--cyan) }
+button:active:enabled { transform:scale(.97) }
+button:disabled { cursor:default; color:var(--muted) }
+button.primary:enabled { color:var(--ink); background:var(--cyan); border-color:var(--cyan) }
+button.stop:enabled { color:var(--pink); border-color:var(--pink) }
+:focus-visible { outline:2px solid var(--yellow); outline-offset:2px }
+.bar,.row,.brand,nav,.actions,#outputs,#outputs label { display:flex; align-items:center; gap:10px }
+.bar { justify-content:space-between; padding:10px 20px; border-bottom:1px solid var(--line) }
+.brand { gap:8px; font-size:16px; font-weight:650; letter-spacing:-.45px }
+.brand svg { width:26px; color:var(--cyan) }
+h1,h2,p { margin:0 }
+h1 { font-size:clamp(23px,3vw,28px); font-weight:620; letter-spacing:-.8px }
+h2 { font-size:17px; margin-bottom:18px; letter-spacing:-.3px; font-weight:600 }
+.muted,#hint { color:var(--muted); font-size:13px; line-height:1.62 }
+.admin .bar { padding:16px max(20px,calc((100% - 920px) / 2)) }
+.admin main { margin:clamp(24px,6vh,64px) auto; width:min(calc(100% - 36px),920px) }
+.row { justify-content:space-between; flex-wrap:wrap }
+.title { margin-bottom:20px }
+#state { color:var(--muted); font-size:13px; font-weight:550 }
+#state::before, #live::before, nav button.active::before {
+  content:""; display:inline-block; width:7px; height:7px;
+  border-radius:50%; margin:0 7px 2px 0; background:currentColor;
+}
+#state.live { color:var(--cyan) }
+.panels { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px }
+.panels section { background:var(--panel); padding:22px; border:1px solid var(--line); border-radius:13px }
+form,fieldset { display:grid; gap:16px; min-width:0; padding:0; margin:0; border:0 }
+.fields { display:grid; grid-template-columns:minmax(0,1fr) 80px; gap:14px }
+label,#choose { display:grid; gap:6px; font-size:13px; font-weight:500 }
+#outputs { flex-wrap:wrap; margin-top:6px; gap:8px }
+#outputs label { gap:6px; flex:1 0 auto; padding:8px 12px; justify-content:center; border-radius:7px; background:var(--field); border:1px solid var(--line) }
+#outputs label:has(:checked) { background:var(--tint); border-color:var(--cyan) }
+#outputs input { margin:0; width:15px; height:15px }
+#viewers { margin-top:20px }
+#viewers > .row { padding:14px 0; border-top:1px solid var(--line) }
+#viewers strong,#viewers small { display:block; overflow-wrap:anywhere }
+#viewers small { color:var(--muted); font-size:13px }
+#viewers .request { color:var(--yellow) }
+#address { font:14px ui-monospace,monospace; overflow-wrap:anywhere; min-width:0 }
+#invitation p { margin-top:10px }
+#error,#notice { margin-top:12px; overflow-wrap:anywhere; color:var(--pink) }
+#notice { color:var(--muted) }
+.viewer {
+  display:grid; grid-template-rows:auto minmax(0,1fr) auto;
+  height:100vh; height:100dvh; padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.viewer .bar { gap:12px; min-width:0; padding:7px 16px }
+.viewer button { background:transparent; border-color:transparent; flex-shrink:0; min-width:42px; min-height:42px }
+.viewer button:enabled:hover { background:var(--panel) }
+.viewer button[aria-pressed=true] { color:var(--cyan); background:var(--tint) }
+nav { gap:3px; overflow:auto; min-width:0 }
+nav button.active::before { color:var(--yellow) }
+.icon { display:grid; place-items:center; padding:6px }
+.icon svg { width:21px; height:21px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+.icon text { font:bold 10px system-ui; fill:currentColor; stroke:none }
+#playIcon { stroke-width:3 }
+#stage { background:#05080b; display:grid; place-items:center; overflow:hidden; position:relative; min-height:0; min-width:0 }
+#screen { position:absolute; overflow:hidden; line-height:0 }
+#picture { display:block; width:100%; height:100% }
+#pointer { position:absolute; top:0; left:0; pointer-events:none; will-change:transform }
+#waiting { text-align:center; padding:24px; max-width:420px; color:#e8f0f7 }
+#code { display:block; font-size:clamp(29px,6vw,45px); letter-spacing:5px; color:#5de0ef; margin:12px auto }
+#hint { color:#abb9c7; margin-top:8px }
+#retry { margin-top:20px }
+#playback { border-top:1px solid var(--line); border-bottom:none; gap:6px }
+#time { color:var(--muted); font-size:13px; white-space:nowrap }
+#seek { flex:1 1 auto; min-width:32px; margin:0 8px; cursor:pointer; height:40px }
+#live { text-transform:uppercase; font-size:12px; letter-spacing:.8px }
+.viewer.clean .bar { display:none }
+.viewer.clean #stage { grid-row:1/-1 }
+@media(max-width:760px) {
+  .panels { grid-template-columns:1fr }
+  .panels section { padding:18px }
+  .viewer .brand span { display:none }
+  .viewer .bar { gap:5px; padding:4px 7px }
+  .viewer nav button { padding:6px 9px; font-size:12px }
+  #seek { margin:0 3px }
+  #playback { gap:2px }
+}
+@media(max-width:420px) {
+  .viewer .brand { display:none }
+  .viewer .bar:has(nav[hidden]) .brand { display:flex }
+  .viewer nav { gap:0 }
+}
+@media(prefers-reduced-motion:reduce) { button:active:enabled { transform:none } }
+@media(prefers-color-scheme:light) {
+  :root {
+    color-scheme:light; --bg:#f2f5f7; --panel:#fff; --field:#f9fbfd; --line:#cad6de;
+    --fg:#172738; --muted:#536779; --cyan:#00697b; --ink:#fff;
+    --tint:#dff4f7; --yellow:#a56600; --pink:#ac1749;
+  }
+}

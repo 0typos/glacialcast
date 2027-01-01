@@ -28,6 +28,40 @@ starts real `gcrelay`, `gcpub`, and `gcview --headless` processes with unique
 temporary state and loopback ports. The viewer is authorized by exchanged
 device keys, decodes across a key rotation, and must stop decoding once revoked.
 
+## Direct browser sharing
+
+The opt-in graphical gate uses a temporary home, a private bus and PipeWire
+server, three headless Mutter outputs, scripted Niri workspace events, Caddy
+on loopback and an isolated Chrome profile. It creates a temporary test CA
+only in that profile. The test needs Linux, uv, Python with PyGObject, GTK 4,
+Cairo and dbus-python, dbus-broker, systemd tools, PipeWire, WirePlumber,
+Mutter, Caddy, NSS certutil, Chrome or Chromium, and the XDG portal and
+permission-store executables under `/usr/libexec`.
+
+```sh
+cargo build --release --locked --bin gcpub
+uv run --script scripts/verify-share.py
+```
+
+The gate launches the desktop page, saves the viewer origin, starts sharing,
+matches the phone's code, checks both portrait and landscape picture content,
+switches keyboard focus, pins a screen, pauses across a single redraw and
+rewinds. A second browser seeks to the beginning while the first stays
+live. The gate requires more than 39 distinct visible pointer positions per
+second at 1 picture per second and checks that revocation clears the image.
+It restarts the service idle, then uses the XDG desktop portal with a test
+chooser to grant two real PipeWire streams in one session. Removing the
+sources must end viewing and reject the old invitation.
+The host's own Niri, screen lock, GPU readback, mobile browser and network
+policy still need separate checks.
+
+For a deployment test use the [private HTTPS setup](internet-deployment.md#private-browser-sharing)
+and a harmless desktop. Check all selected screens from an invited LAN phone,
+then confirm that a VPN browser waits without receiving names or pixels.
+Disconnect a LAN viewer and confirm reopening the link now requires approval
+for its address. Stop, confirm the old link fails, and restart the service.
+It should retain settings, start idle and have no pending requests or history.
+
 ## Interactive demo
 
 In three terminals:

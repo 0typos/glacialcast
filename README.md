@@ -1,6 +1,56 @@
 # GlacialCast
 
-GlacialCast is a native Linux screen-streaming system with three programs:
+GlacialCast shares Wayland screens at low frame rates while the pointer moves
+independently. For a phone or laptop on your LAN or VPN, use the publishing
+desktop's **direct browser service**. The viewer only opens a private link.
+
+## Share in a browser
+
+Install the client package and [configure the local HTTPS proxy](docs/internet-deployment.md#private-browser-sharing).
+Run these as the desktop user in the graphical session.
+
+```sh
+systemctl --user enable --now glacialcast-share.service
+gcpub share ui
+```
+
+The service starts idle at login. Enter the HTTPS address, select your
+screens and choose **Start sharing**. Copy the link. Match the browser's
+code before approving it, or set a trusted LAN subnet for automatic approval.
+Every admitted browser can rewind through the retained part of this share,
+including time before it joined. History has no time limit. The publisher
+keeps changes in memory and drops the oldest as it reaches a 1 GiB budget.
+It writes no recording files. **Stop sharing** clears the link, grants and
+history. Settings survive restarts.
+
+The same controls work over SSH as the desktop user. On Niri, save
+specific connectors with repeated `--monitor-name DP-3` arguments, or
+save all currently enabled outputs. Other desktops use the portal chooser
+on the publishing desktop at start. Omit `--all-monitors` there.
+
+```sh
+gcpub share set --origin https://desk.example --all-monitors --fps 1
+gcpub share set --auto-approve 192.168.1.0/24
+gcpub share start
+gcpub share status
+gcpub share approve 438152
+gcpub share revoke 438152
+gcpub share stop
+```
+
+Use the actual request code from `status`. Use `deny` to decline a request
+and `set --auto-approve off` to require approval for everyone. A link is
+always required. Change settings while idle. The [settings example](packaging/share.toml.example)
+lists the defaults and storage path.
+
+**Follow** tracks Niri keyboard focus. Choose any screen to pin it for
+your browser and choose **Follow** to rejoin. The dot marks the focused
+screen. Pause, drag the timeline or jump back ten seconds. **Live** catches
+up. Pinning and playback are independent per browser.
+
+## Native encrypted streaming
+
+The native route uses three programs.
 
 - `gcpub` captures Wayland screens, encrypts them end to end, and approves viewers.
 - `gcrelay` stores and forwards opaque history without receiving media keys.
@@ -11,7 +61,7 @@ identity, every relay hop uses Noise XX, and publishers send signed HPKE key
 envelopes only to approved viewer identities. A changed relay TOFU key fails
 closed. The relay can delay or drop data, but cannot decrypt or forge a stream.
 
-## Quick start
+### Native quick start
 
 Build and start a public-admission relay (stream names are public; media is not):
 
@@ -66,7 +116,7 @@ mismatch is hidden rather than silently accepted.
 Replacing a publisher intentionally requires `gcview --distrust OLD_KEY` and
 then `gcview --trust NEW_KEY`.
 
-## Configuration
+### Native configuration
 
 The relay reads `relay.toml`; see `packaging/server.toml.example`. Defaults are
 ports 8900/8899 and 100 MiB or 24 hours retained per stream. `[access]` may be

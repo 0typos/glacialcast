@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1117">
+  <title>GlacialCast · Watch</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body class="viewer">
+  <header class="bar">
+    <div class="brand"><svg viewBox="0 0 32 28" aria-hidden="true"><path fill="currentColor" d="M0 26 14 2l6 10-4 7-3-5-7 12zM11 26l11-18 10 18h-7l-3-6-4 6z"/></svg><span>GlacialCast</span></div>
+    <nav id="screens" aria-label="Screens" hidden>
+      <button id="follow" aria-pressed="true" title="Follow the presenter's keyboard focus">Follow</button>
+    </nav>
+    <button id="expand" class="icon" aria-label="Full screen" title="Full screen" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></svg>
+    </button>
+  </header>
+  <main id="stage">
+    <section id="waiting" aria-live="polite">
+      <h1 id="message">Connecting…</h1>
+      <strong id="code"></strong>
+      <p id="hint"></p>
+      <button id="retry" class="primary" hidden>Reconnect</button>
+    </section>
+    <div id="screen" hidden>
+      <canvas id="picture" aria-label="Shared screen"></canvas>
+      <canvas id="pointer" aria-hidden="true" hidden></canvas>
+    </div>
+  </main>
+  <footer id="playback" class="bar" hidden>
+    <button id="pause" class="icon" aria-label="Pause" title="Pause">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path id="playIcon" d="M8 5v14M16 5v14"/></svg>
+    </button>
+    <button id="back" class="icon" aria-label="Back 10 seconds" title="Back 10 seconds">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9a9 9 0 1 1 0 7M4 3v6h6"/><text x="6" y="16">10</text></svg>
+    </button>
+    <output id="time" for="seek">0:00</output>
+    <input type="range" id="seek" min="0" max="1" value="1" step="1" aria-label="Playback position">
+    <button id="live" title="Return to live" aria-pressed="true">Live</button>
+  </footer>
+</body>
+</html>

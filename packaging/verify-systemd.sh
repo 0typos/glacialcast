@@ -5,6 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${repo_root}"
 
 grep -Fq -- '--foreground' deploy/gcpub.service
+grep -Fxq 'ExecStart=/usr/local/bin/gcpub share serve' deploy/glacialcast-share.service
 grep -Fq -- '--publisher-addr' deploy/gcrelay.service
 grep -Fq -- '--viewer-addr' deploy/gcrelay.service
 if grep -Eq -- 'control-addr|retention-bytes-per-stream|print-viewer-key' \
@@ -23,8 +24,11 @@ if command -v systemd-analyze >/dev/null; then
     deploy/gcrelay.service >"${work_dir}/gcrelay.service"
   sed "s#/usr/local/bin/gcpub#${repo_root}/target/release/gcpub#" \
     deploy/gcpub.service >"${work_dir}/gcpub.service"
+  sed "s#/usr/local/bin/gcpub#${repo_root}/target/release/gcpub#" \
+    deploy/glacialcast-share.service >"${work_dir}/glacialcast-share.service"
   systemd-analyze verify "${work_dir}/gcrelay.service"
   systemd-analyze --user verify "${work_dir}/gcpub.service"
+  systemd-analyze --user verify "${work_dir}/glacialcast-share.service"
 fi
 
 echo "PASS: native systemd units use current commands and validate"

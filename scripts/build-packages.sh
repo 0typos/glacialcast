@@ -45,6 +45,8 @@ sed 's#/usr/local/bin/#/usr/bin/#g' \
   deploy/gcrelay.service >"${staging}/systemd/gcrelay.service"
 sed 's#/usr/local/bin/#/usr/bin/#g' \
   deploy/gcpub.service >"${staging}/systemd/gcpub.service"
+sed 's#/usr/local/bin/#/usr/bin/#g' \
+  deploy/glacialcast-share.service >"${staging}/systemd/glacialcast-share.service"
 
 # A stale /usr/local path in a packaged unit means a service that cannot start.
 for unit in "${staging}"/systemd/*.service; do

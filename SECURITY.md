@@ -24,7 +24,28 @@ The latest 1.x release and the tip of `main` are supported. Security fixes ship
 as patch releases on the current minor line; older minor lines are unsupported
 after a newer minor release is available.
 
-## Security boundary
+## Direct browser sharing
+
+`gcpub share` trusts the publishing desktop, its loopback clients, the local
+HTTPS proxy and each admitted browser with plaintext. Use it on a trusted
+single-user machine. Keep the [proxy](docs/internet-deployment.md#private-browser-sharing)
+private to your LAN or VPN. Local processes can impersonate the proxy.
+Anyone with the invitation on an auto-approved subnet can see all selected
+screens and rewind before their arrival. A VPN that translates source
+addresses into the trusted subnet will also qualify. Leave auto-approval off
+where those sources cannot be distinguished.
+
+Treat links, copied terminal output and the desktop control page as private.
+The link is a bearer invitation, and the code identifies a pending browser
+for the presenter. The browser receives a separate grant only on admission.
+Disconnecting it closes access and requires approval for subsequent requests
+from that address for the rest of this share. To invalidate the link
+everywhere, stop sharing. No action can retract pixels already delivered.
+The service retains history in process memory, subject to the host's swap
+and memory policies. A screen lock can hide current pixels while older
+pictures remain available. Use Stop to end access before leaving the desktop.
+
+## Native security boundary
 
 The publisher and approved viewer device are trusted with plaintext. The relay
 and network are not. A relay may actively alter, substitute, replay, reorder,

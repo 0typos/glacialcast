@@ -1,0 +1,51 @@
+[Unit]
+Description=GlacialCast direct browser sharing
+Documentation=https://github.com/0typos/glacialcast
+PartOf=graphical-session.target
+After=graphical-session-pre.target pipewire.service
+Wants=pipewire.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/gcpub share serve
+Restart=on-failure
+RestartSec=5
+UMask=0077
+LimitCORE=0
+CoredumpFilter=0x0
+RuntimeDirectory=glacialcast-share
+RuntimeDirectoryMode=0700
+StateDirectory=glacialcast-share
+StateDirectoryMode=0700
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Read the user's PipeWire configuration and connect to the desktop sockets.
+ProtectHome=read-only
+PrivateTmp=yes
+# PrivateDevices would hide the DRM render node required for DMA-BUF readback.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# PipeWire probes real-time scheduling and falls back on permission denial.
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+
+[Install]
+WantedBy=graphical-session.target

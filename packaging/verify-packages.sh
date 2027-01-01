@@ -88,6 +88,7 @@ done
 rpm_package="$(find "${dist_dir}" -name 'gcrelay*.rpm' -print -quit)"
 deb_package="$(find "${dist_dir}" -name 'gcrelay*.deb' -print -quit)"
 client_rpm="$(find "${dist_dir}" -name 'gcpub*.rpm' -print -quit)"
+client_deb="$(find "${dist_dir}" -name 'gcpub*.deb' -print -quit)"
 
 expect_paths() {
   local listing="$1"
@@ -114,6 +115,9 @@ if [[ -n "${rpm_package}" ]] && command -v rpm >/dev/null; then
   # The relay must not drag a graphics stack onto a headless host.
   requires="$(rpm -qp --requires "${client_rpm:-${rpm_package}}" 2>/dev/null)"
   if [[ -n "${client_rpm}" ]]; then
+    expect_paths "$(rpm -qlp "${client_rpm}" 2>/dev/null)" \
+      /usr/lib/systemd/user/glacialcast-share.service \
+      /usr/share/doc/gcpub/share.toml.example
     grep -q 'pipewire' <<<"${requires}" || {
       echo "the publisher package does not depend on PipeWire" >&2
       exit 1
@@ -131,6 +135,11 @@ if [[ -n "${deb_package}" ]] && command -v dpkg >/dev/null; then
   expect_paths "${listing}" \
     ./usr/bin/gcrelay \
     ./usr/lib/systemd/system/gcrelay.service
+  if [[ -n "${client_deb}" ]]; then
+    expect_paths "$(dpkg -c "${client_deb}" | awk '{print $6}')" \
+      ./usr/lib/systemd/user/glacialcast-share.service \
+      ./usr/share/doc/gcpub/share.toml.example
+  fi
 fi
 
 echo "PASS: packages install files without enabling anything, and split their dependencies"

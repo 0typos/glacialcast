@@ -1,0 +1,529 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["playwright"]
+# ///
+"""Opt-in browser gate on a private Mutter, D-Bus, PipeWire and TLS session.
+
+Never capture the login session or load a personal browser profile. The GTK
+and D-Bus fixtures need the distribution's GI bindings, so run them through
+uv with the system interpreter outside the Playwright environment.
+"""
+
+import contextlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = ROOT / "target/release/gcpub"
+
+
+def fixture():
+    """Place a known color patch on each virtual monitor and change it once."""
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    home = Path(os.environ["HOME"])
+    assert os.environ["WAYLAND_DISPLAY"] == "wayland-v"
+    assert os.environ["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=" + str(home / "rt/bus")
+
+    def draw(widget, ctx, width, height, name):
+        ctx.set_source_rgb(0.12, 0.38, 0.54)
+        ctx.paint()
+        ctx.set_source_rgb(0.9 if (home / "change").exists() else 0.2, 0.4, 0.2)
+        ctx.rectangle(0, 0, 180, 180)
+        ctx.fill()
+        ctx.move_to(220, 150)
+        ctx.set_font_size(28)
+        ctx.show_text(name)
+        (home / name).touch()
+
+    def activate(app):
+        for monitor in Gdk.Display.get_default().get_monitors():
+            window = Gtk.ApplicationWindow(application=app)
+            area = Gtk.DrawingArea()
+            area.set_draw_func(draw, monitor.get_connector())
+            window.set_child(area)
+            window.fullscreen_on_monitor(monitor)
+            window.present()
+
+            def update(widget=area):
+                if not (home / "change").exists():
+                    return True
+                widget.queue_draw()
+                return False
+
+            GLib.timeout_add(20, update)
+
+    app = Gtk.Application(application_id="org.glacialcast.Fixture")
+    app.connect("activate", activate)
+    app.run([])
+
+
+def move_pointer():
+    """Send motion only on the test bus, independent of any desktop session."""
+    import math
+
+    import dbus
+
+    home = Path(os.environ["HOME"])
+    assert os.environ["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=" + str(home / "rt/bus")
+    assert os.environ["XDG_RUNTIME_DIR"] == str(home / "rt")
+    bus = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+    name = "org.gnome.Mutter.RemoteDesktop"
+    manager = dbus.Interface(
+        bus.get_object(name, "/org/gnome/Mutter/RemoteDesktop"), name
+    )
+    session = dbus.Interface(
+        bus.get_object(name, manager.CreateSession()), name + ".Session"
+    )
+    session.Start()
+    start = time.monotonic()
+    x = y = 0
+    try:
+        for i in range(1200):
+            dx, dy = round(120 * math.sin(i / 38)), round(85 * math.sin(i / 21))
+            session.NotifyPointerMotionRelative(dx - x, dy - y)
+            x, y = dx, dy
+            time.sleep(max(0, start + (i + 1) / 120 - time.monotonic()))
+    finally:
+        session.Stop()
+
+
+def portal_chooser():
+    """Give the private XDG portal one selection backed by two real Mutter nodes."""
+    import dbus
+    import dbus.mainloop.glib
+    import dbus.service
+    from gi.repository import GLib
+
+    home = Path(os.environ["HOME"])
+    assert os.environ["WAYLAND_DISPLAY"] == "wayland-v"
+    assert os.environ["XDG_RUNTIME_DIR"] == str(home / "rt")
+    assert os.environ["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=" + str(home / "rt/bus")
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+    name = dbus.service.BusName(
+        "org.freedesktop.impl.portal.desktop.fixture", bus=bus, do_not_queue=True
+    )
+    interface = "org.freedesktop.impl.portal.ScreenCast"
+    properties = "org.freedesktop.DBus.Properties"
+
+    def mutter(path="/org/gnome/Mutter/ScreenCast", suffix=""):
+        service = "org.gnome.Mutter.ScreenCast"
+        return dbus.Interface(bus.get_object(service, path), service + suffix)
+
+    class Chooser(dbus.service.Object):
+        @dbus.service.method(properties, in_signature="s", out_signature="a{sv}")
+        def GetAll(self, iface):
+            return {
+                "version": dbus.UInt32(4),
+                "AvailableSourceTypes": dbus.UInt32(1),
+                "AvailableCursorModes": dbus.UInt32(4),
+            }
+
+        @dbus.service.method(properties, in_signature="ss", out_signature="v")
+        def Get(self, iface, prop):
+            return self.GetAll(iface)[prop]
+
+        @dbus.service.method(interface, in_signature="oosa{sv}", out_signature="ua{sv}")
+        def CreateSession(self, handle, session, app, options):
+            return 0, {"session_id": "fixture"}
+
+        @dbus.service.method(interface, in_signature="oosa{sv}", out_signature="ua{sv}")
+        def SelectSources(self, handle, session, app, options):
+            assert options["multiple"] and options["cursor_mode"] == 4
+            return 0, {}
+
+        @dbus.service.method(
+            interface,
+            in_signature="oossa{sv}",
+            out_signature="ua{sv}",
+            async_callbacks=("reply", "error"),
+        )
+        def Start(self, handle, session, app, window, options, reply, error):
+            capture = mutter(mutter().CreateSession({}), ".Session")
+            nodes = {}
+
+            def added(index, node):
+                size = [(720, 1280), (1280, 720)][index]
+                nodes[index] = (node, {"size": dbus.Struct(size, signature="ii")})
+                if len(nodes) == 2:
+                    streams = dbus.Array([nodes[0], nodes[1]], signature="(ua{sv})")
+                    reply(0, {"streams": streams})
+
+            for index in range(2):
+                path = capture.RecordMonitor(
+                    f"Meta-{index}", {"cursor-mode": dbus.UInt32(2)}
+                )
+                mutter(path, ".Stream").connect_to_signal(
+                    "PipeWireStreamAdded", lambda node, i=index: added(i, node)
+                )
+            capture.Start()
+
+            def stop():
+                if not (home / "end-source").exists():
+                    return True
+                capture.Stop()
+                return False
+
+            GLib.timeout_add(50, stop)
+
+    Chooser(name, "/org/freedesktop/portal/desktop")
+    (home / "chooser-ready").touch()
+    GLib.MainLoop().run()
+
+
+def wait(predicate, description):
+    until = time.monotonic() + 12
+    while time.monotonic() < until:
+        if predicate():
+            return
+        time.sleep(0.04)
+    raise TimeoutError(description)
+
+
+def terminate(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=3)
+
+
+def run_gate(home, stack):
+    from playwright.sync_api import sync_playwright
+
+    runtime = home / "rt"
+    runtime.mkdir(mode=0o700)
+    bus = runtime / "bus"
+    env = {
+        "HOME": str(home),
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "XDG_RUNTIME_DIR": str(runtime),
+        "XDG_STATE_HOME": str(home / "state"),
+        "XDG_CONFIG_HOME": str(home / "config"),
+        "XDG_DATA_HOME": str(home / "data"),
+        "XDG_CACHE_HOME": str(home / "cache"),
+        "XDG_SESSION_TYPE": "wayland",
+        "GSETTINGS_BACKEND": "memory",
+        "WAYLAND_DISPLAY": "wayland-v",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + str(bus),
+        "PIPEWIRE_RUNTIME_DIR": str(runtime),
+        "XDG_CURRENT_DESKTOP": "GNOME",
+        "LIBGL_ALWAYS_SOFTWARE": "1",
+        "GDK_BACKEND": "wayland",
+        "GSK_RENDERER": "cairo",
+        "TOKIO_WORKER_THREADS": "2",
+    }
+    assert env["DBUS_SESSION_BUS_ADDRESS"] != os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    assert env["XDG_RUNTIME_DIR"] != os.environ.get("XDG_RUNTIME_DIR")
+
+    def spawn(*args):
+        process = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL)
+        stack.callback(terminate, process)
+        return process
+
+    def command(*args):
+        return subprocess.check_output(args, env=env, text=True, timeout=15)
+
+    def cli(*args):
+        return command(BINARY, "share", *args)
+
+    def names():
+        return command(
+            "busctl",
+            "--address=" + env["DBUS_SESSION_BUS_ADDRESS"],
+            "list",
+            "--acquired",
+            "--no-legend",
+        )
+
+    config = home / "bus.conf"
+    config.write_text(
+        '<busconfig><type>session</type><auth>EXTERNAL</auth><policy context="default">'
+        '<allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>'
+    )
+    spawn(
+        "systemd-socket-activate",
+        "--now",
+        "-E",
+        "XDG_RUNTIME_DIR",
+        "-E",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "-E",
+        "HOME",
+        "--listen=" + str(bus),
+        "--",
+        "dbus-broker-launch",
+        "--scope",
+        "user",
+        "--config-file",
+        config,
+    )
+    wait(lambda: bus.exists() and "org.freedesktop.DBus" in names(), "test bus")
+    spawn("pipewire")
+    wait(lambda: (runtime / "pipewire-0").exists(), "PipeWire")
+    spawn("wireplumber", "--profile=policy")
+    spawn(
+        "mutter",
+        "--wayland",
+        "--no-x11",
+        "--headless",
+        "--virtual-monitor=720x1280@60",
+        "--virtual-monitor=1280x720@60",
+        "--virtual-monitor=720x1280@60",
+        "--wayland-display=wayland-v",
+    )
+    wait(
+        lambda: (
+            (runtime / "wayland-v").exists()
+            and "org.gnome.Mutter.ScreenCast" in names()
+        ),
+        "virtual compositor",
+    )
+    fixture_cmd = [
+        shutil.which("uv"),
+        "run",
+        "--offline",
+        "--no-project",
+        "--python",
+        "/usr/bin/python3",
+        "python",
+        Path(__file__).resolve(),
+    ]
+    spawn(*fixture_cmd, "fixture")
+    wait(lambda: all((home / f"Meta-{i}").exists() for i in range(3)), "GTK fixtures")
+    # The private Mutter test server implements the same API as Niri.
+    # Feed focus events through a separate, deterministic IPC socket.
+    focus = stack.enter_context(socket.socket(socket.AF_UNIX))
+    focus.settimeout(5)
+    focus.bind(str(runtime / "focus"))
+    focus.listen(1)
+    env.update(XDG_CURRENT_DESKTOP="niri", NIRI_SOCKET=str(runtime / "focus"))
+    service = spawn(BINARY, "share", "serve", "--port", "0")
+    control = runtime / "glacialcast-share/control.json"
+    wait(control.exists, "control endpoint")
+    admin = json.loads(control.read_text())
+    status = cli("status")
+    assert status.startswith("Idle")
+    backend = re.search(r"127\.0\.0\.1:\d+", status)[0]
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+    origin = f"https://localhost:{port}"
+    caddy = home / "Caddyfile"
+    caddy.write_text(
+        "{\n admin off\n skip_install_trust\n auto_https disable_redirects\n}\n"
+        + origin
+        + " {\n bind 127.0.0.1\n tls internal\n reverse_proxy "
+        + backend
+        + "\n}\n"
+    )
+    spawn("caddy", "run", "--config", caddy)
+    root = home / "data/caddy/pki/authorities/local/root.crt"
+    wait(root.is_file, "ephemeral certificate")
+    for nss in (home / ".pki/nssdb", home / "data/pki/nssdb"):
+        nss.mkdir(mode=0o700, parents=True)
+        command("certutil", "-d", "sql:" + str(nss), "-N", "--empty-password")
+        command(
+            "certutil",
+            "-d",
+            "sql:" + str(nss),
+            "-A",
+            "-t",
+            "C,,",
+            "-n",
+            "test",
+            "-i",
+            root,
+        )
+
+    p = stack.enter_context(sync_playwright())
+    chrome = shutil.which("google-chrome") or shutil.which("chromium")
+    browser = p.chromium.launch(
+        headless=True,
+        executable_path=chrome,
+        chromium_sandbox=True,
+        env=env,
+        args=["--disable-background-networking", "--disable-sync", "--no-first-run"],
+    )
+    stack.callback(browser.close)
+    desktop = browser.new_page()
+    desktop.set_default_timeout(6000)
+    desktop.goto(f"http://127.0.0.1:{admin['port']}/#{admin['secret']}")
+    desktop.locator("#origin").fill(origin)
+    desktop.locator("#toggle").click()
+    desktop.locator("#copy").wait_for()
+    link = cli("status").splitlines()
+    link = next(line for line in link if line.startswith(origin + "/#"))
+    ipc = stack.enter_context(focus.accept()[0])
+    ipc.settimeout(3)
+    assert ipc.recv(100) == b'"EventStream"\n'
+    workspaces = [
+        {"id": i, "output": f"Meta-{i}", "is_focused": i == 1} for i in range(3)
+    ]
+    ipc.sendall(
+        json.dumps({"WorkspacesChanged": {"workspaces": workspaces}}).encode() + b"\n"
+    )
+    phone = browser.new_page(
+        viewport={"width": 393, "height": 852}, is_mobile=True, has_touch=True
+    )
+    phone.set_default_timeout(6000)
+    phone.goto(link)
+    phone.locator("#code").wait_for()
+    code = phone.locator("#code").inner_text()
+    desktop.get_by_text("Request " + code, exact=True).wait_for()
+    desktop.get_by_role("button", name="Approve", exact=True).click()
+    phone.locator("#screen").wait_for()
+
+    def expect(expression):
+        wait(lambda: phone.evaluate(expression), expression)
+
+    def patch(red):
+        expect(
+            'picture.width>0 && Math.abs(picture.getContext("2d").getImageData(80,80,1,1).data[0]-'
+            + str(red)
+            + ")<10"
+        )
+
+    expect("picture.width===1280")
+    patch(51)
+    ipc.sendall(b'{"WorkspaceActivated":{"id":2,"focused":true}}\n')
+    expect("picture.height===1280")
+    patch(51)
+    phone.get_by_role("button", name="Meta-0").click()
+    ipc.sendall(b'{"WorkspaceActivated":{"id":1,"focused":true}}\n')
+    expect("document.querySelector('nav .active')?.textContent==='Meta-1'")
+    assert phone.evaluate("picture.height===1280")
+    phone.get_by_text("Follow").click()
+    expect("picture.width===1280")
+    phone.locator("#pause").click()
+    phone.get_by_role("button", name="Play", exact=True).wait_for()
+    (home / "change").touch()
+    phone.wait_for_timeout(1500)
+    patch(51)
+    phone.locator("#live").click()
+    patch(230)
+    phone.locator("#back").click()
+    patch(51)
+    phone.locator("#live").click()
+    patch(230)
+
+    # A newly admitted viewer can rewind before joining without moving the
+    # first viewer's playhead.
+    late = browser.new_page()
+    late.set_default_timeout(6000)
+    late.goto(link)
+    late.locator("#code").wait_for()
+    cli("approve", late.locator("#code").inner_text())
+    late.locator("#screen").wait_for()
+    late.locator("#pause").click()
+    late.get_by_role("button", name="Play", exact=True).wait_for()
+    late.locator("#seek").press("Home")
+    wait(
+        lambda: late.evaluate(
+            'state.position===0 && picture.width && picture.getContext("2d").getImageData(80,80,1,1).data[0]<70'
+        ),
+        "new viewer rewound to the initial picture",
+    )
+    assert phone.evaluate("state.live")
+    patch(230)
+    late.close()
+    spawn(*fixture_cmd, "motion")
+    expect("state.screens.some(s=>s.pointer)")
+    moving = phone.evaluate("state.screens.find(s=>s.pointer).name")
+    phone.get_by_role("button", name=moving).click()
+    phone.locator("#pointer").wait_for()
+    measured = phone.evaluate("""()=>new Promise(resolve=>{
+        const p=document.getElementById('pointer'),start=performance.now();
+        let last,changes=0;
+        function frame(now){
+            if(!p.hidden && p.style.transform!==last){changes++;last=p.style.transform}
+            if(now-start>=3000)resolve(changes*1000/(now-start));
+            else requestAnimationFrame(frame);
+        }
+        requestAnimationFrame(frame);
+    })""")
+    assert measured > 39, measured
+    cli("revoke", code)
+    phone.get_by_text("Viewing ended").wait_for()
+    assert phone.evaluate("picture.width===0")
+    assert cli("stop").startswith("Idle")
+    print(
+        f"PASS: approval, focus, pin, rewind, revoke, {measured:.1f} cursor changes/s at 1 picture/s"
+    )
+
+    # Exercise the portal FD path with the real broker. Only the chooser is
+    # scripted. Reuse the saved origin and restart idle on the same backend.
+    desktop.close()
+    terminate(service)
+    assert not control.exists()
+    del env["NIRI_SOCKET"]
+    portals = home / "portals"
+    portals.mkdir()
+    env.update(XDG_CURRENT_DESKTOP="fixture", XDG_DESKTOP_PORTAL_DIR=str(portals))
+    (portals / "fixture.portal").write_text(
+        "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.fixture\n"
+        "Interfaces=org.freedesktop.impl.portal.ScreenCast;\nUseIn=fixture\n"
+    )
+    config = home / "config/xdg-desktop-portal"
+    config.mkdir(parents=True, exist_ok=True)
+    (config / "portals.conf").write_text("[preferred]\ndefault=fixture\n")
+    spawn(*fixture_cmd, "chooser")
+    wait((home / "chooser-ready").exists, "test chooser")
+    spawn("/usr/libexec/xdg-permission-store")
+    wait(lambda: "org.freedesktop.impl.portal.PermissionStore" in names(), "store")
+    spawn("/usr/libexec/xdg-desktop-portal")
+    wait(lambda: "org.freedesktop.portal.Desktop" in names(), "desktop portal")
+    spawn(BINARY, "share", "serve", "--port", backend.split(":")[1])
+    wait(control.exists, "restarted service")
+    assert cli("status").startswith("Idle")
+    cli("set", "--portal")
+    # The new invitation changes only the fragment of the current tab.
+    phone.goto(
+        next(s for s in cli("start").splitlines() if s.startswith(origin + "/#"))
+    )
+    phone.locator("#code").wait_for()
+    assert phone.url == origin + "/"
+    cli("approve", phone.locator("#code").inner_text())
+    expect("picture.height===1280")
+    patch(230)
+    phone.get_by_role("button", name="Screen 2").click()
+    expect("picture.width===1280")
+    patch(230)
+    (home / "end-source").touch()
+    phone.get_by_text("Viewing ended").wait_for()
+    assert phone.evaluate("picture.width===0")
+    assert cli("status").startswith("Idle")
+    phone.get_by_role("button", name="Reconnect").click()
+    phone.get_by_text("Unable to join").wait_for()
+    print("PASS: idle restart, two portal screens, source removal ends access")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["fixture"]:
+        fixture()
+    elif sys.argv[1:] == ["motion"]:
+        move_pointer()
+    elif sys.argv[1:] == ["chooser"]:
+        portal_chooser()
+    else:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            contextlib.ExitStack() as stack,
+        ):
+            run_gate(Path(directory), stack)

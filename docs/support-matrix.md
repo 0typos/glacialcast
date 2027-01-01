@@ -2,6 +2,7 @@
 
 | Component | Implemented | Release evidence |
 | --- | --- | --- |
+| Direct browser service | `gcpub share`, local HTTPS proxy, desktop UI and CLI, per-screen JPEGs, separate cursor, Niri focus and shared rewind | Experimental. Tested with virtual Mutter monitors, PipeWire and headless Chrome at mobile dimensions. Physical mobile browsers need validation. |
 | Publisher capture | XDG Portal/PipeWire on Wayland; deterministic test source | Synthetic CI; compositor-specific validation required |
 | Publisher encoding | OpenH264 H.264 Annex-B | Synthetic E2E validated |
 | Viewer window | egui/winit on Wayland and X11 | Builds on Linux; target-session validation required |
