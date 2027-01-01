@@ -466,10 +466,15 @@ def run_gate(home, stack):
             },
         )
 
+    # A fitted portrait can have space above and below it on a tall phone.
+    fitted = phone.locator("#screen").bounding_box()
     fingers("Start", (145, 400), (245, 400))
     fingers("Move", (95, 400), (295, 400))
     fingers("End")
-    expect("screenBox.clientHeight > stage.clientHeight * 1.8")
+    expect(
+        f"Math.abs(screenBox.clientHeight - {2 * fitted['height']}) <= 1 && "
+        f"Math.abs(screenBox.clientWidth - {2 * fitted['width']}) <= 1"
+    )
     x = phone.locator("#screen").bounding_box()["x"]
     fingers("Start", (185, 400))
     fingers("Move", (240, 400))
@@ -477,11 +482,20 @@ def run_gate(home, stack):
     expect(f"screenBox.getBoundingClientRect().x > {x + 40}")
     phone.locator("#fit").tap()
     touch.detach()
-    for width, height in [(568, 320), (393, 852)]:
+
+    # Both rows stay compact, with the full bar height available for touch.
+    for width, height in [(320, 568), (568, 320), (393, 852)]:
         phone.set_viewport_size({"width": width, "height": height})
         expect(
             "stage.clientHeight < innerHeight && document.body.scrollWidth <= innerWidth"
         )
+        assert phone.evaluate("""() => {
+            const bars = document.querySelectorAll('.bar');
+            return [...bars].every(bar => bar.clientHeight <= 40 && bar.scrollWidth <= bar.clientWidth)
+                && el('screens').scrollWidth <= el('screens').clientWidth
+                && slider.clientWidth >= 80
+                && [slider, el('pause'), el('follow'), el('expand')].every(e => e.clientHeight >= 32);
+        }"""), (width, height)
         phone.locator("#viewport").tap()
         expect("stage.clientHeight === innerHeight")
         assert phone.locator("header").is_hidden()
@@ -490,6 +504,17 @@ def run_gate(home, stack):
         expect("stage.clientHeight < innerHeight")
         assert phone.locator("header").is_visible()
         assert phone.locator("#playback").is_visible()
+
+    # A long output name must fit between sticky Follow and the zoom controls.
+    assert phone.locator("#screens button:last-child").evaluate("""button => {
+        const label = button.querySelector('span'), name = label.textContent;
+        label.textContent = 'DisplayPort-1-Extended-Presentation-Monitor';
+        button.scrollIntoView({inline:'nearest'});
+        const rect = label.getBoundingClientRect();
+        label.textContent = name;
+        return rect.left >= el('follow').getBoundingClientRect().right &&
+            rect.right <= el('tools').getBoundingClientRect().left;
+    }""")
     phone.get_by_role("button", name="Meta-0").click()
     ipc.sendall(b'{"WorkspaceActivated":{"id":1,"focused":true}}\n')
     expect("document.querySelector('nav .active')?.textContent==='Meta-1'")
@@ -536,13 +561,28 @@ def run_gate(home, stack):
     late.locator("#code").wait_for()
     cli("approve", late.locator("#code").inner_text())
     late.locator("#screen").wait_for()
+    assert late.evaluate("innerHeight - stage.clientHeight <= 64")
     late.keyboard.press("1")
     wait(lambda: late.evaluate("pin===0 && picture.height===1280"), "keyboard pin")
     late.keyboard.press("0")
     wait(lambda: late.evaluate("pin===null && picture.width===1280"), "keyboard follow")
+
+    # Previewing a delay must not move the timeline underneath the pointer.
+    seek = late.locator("#seek")
+    track = seek.bounding_box()
+    y = track["y"] + track["height"] / 2
+    late.mouse.move(track["x"] + track["width"] - 4, y)
+    late.mouse.down()
+    late.mouse.move(track["x"] + track["width"] / 2, y)
+    late.locator("#preview").wait_for()
+    assert seek.bounding_box() == track
+    late.mouse.up()
+    wait(lambda: late.evaluate("!state.live"), "drag from live")
+    late.keyboard.press("l")
+    wait(lambda: late.evaluate("state.live"), "live after dragging")
     late.keyboard.press("Space")
     late.get_by_role("button", name="Play", exact=True).wait_for()
-    late.locator("#seek").press("Home")
+    seek.press("Home")
     wait(
         lambda: late.evaluate(
             'state.position===0 && picture.width && picture.getContext("2d").getImageData(80,80,1,1).data[0]<70'

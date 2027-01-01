@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0c141d">
+  <meta name="theme-color" content="#04080d">
   <title>GlacialCast · Watch</title>
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
@@ -46,27 +46,25 @@
     <div id="feedback" role="status" hidden></div>
   </main>
   <footer id="playback" class="bar" hidden>
+    <button id="pause" class="icon" aria-label="Pause" title="Pause (Space)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path id="playIcon" fill="currentColor" stroke="none" d="M6 4h4v16H6zm8 0h4v16h-4z"/></svg>
+    </button>
+    <button id="back" class="icon" aria-label="Back 10 seconds" title="Back 10 seconds (←)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 8A9 9 0 1 1 3 15M3.5 3v5h5"/><text x="6.4" y="16">10</text></svg>
+    </button>
+    <button id="forward" class="icon" aria-label="Forward 10 seconds" title="Forward 10 seconds (→)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 8A9 9 0 1 0 21 15m-.5-12v5h-5"/><text x="6.4" y="16">10</text></svg>
+    </button>
+    <div class="clock"><span id="time">0:00</span><span class="separator">/</span><span id="total">0:00</span></div>
+    <span id="behind" hidden></span>
     <div id="timeline">
       <input type="range" id="seek" min="0" max="1" value="1" step="1" aria-label="Playback position">
       <span id="preview" hidden></span>
     </div>
-    <div class="transport">
-      <button id="pause" class="icon" aria-label="Pause" title="Pause (Space)">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path id="playIcon" fill="currentColor" stroke="none" d="M6 4h4v16H6zm8 0h4v16h-4z"/></svg>
-      </button>
-      <button id="back" class="icon" aria-label="Back 10 seconds" title="Back 10 seconds (←)">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 8A9 9 0 1 1 3 15M3.5 3v5h5"/><text x="6.4" y="16">10</text></svg>
-      </button>
-      <button id="forward" class="icon" aria-label="Forward 10 seconds" title="Forward 10 seconds (→)">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 8A9 9 0 1 0 21 15m-.5-12v5h-5"/><text x="6.4" y="16">10</text></svg>
-      </button>
-      <div class="clock"><span id="time">0:00</span><span class="separator">/</span><span id="total">0:00</span></div>
-      <span id="behind" hidden></span>
-      <button id="help" class="icon" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="1.5" y="5" width="21" height="14" rx="3"/><path d="M5.5 9h.1m4.2 0h.1m4.2 0h.1m4.2 0h.1m-13 3h.1m4.2 0h.1m4.2 0h.1m4.2 0h.1M8 15.5h8"/></svg>
-      </button>
-      <button id="live" title="Return to live (L)" aria-pressed="true">Live</button>
-    </div>
+    <button id="help" class="icon" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="1.5" y="5" width="21" height="14" rx="3"/><path d="M5.5 9h.1m4.2 0h.1m4.2 0h.1m4.2 0h.1m-13 3h.1m4.2 0h.1m4.2 0h.1m4.2 0h.1M8 15.5h8"/></svg>
+    </button>
+    <button id="live" title="Return to live (L)" aria-pressed="true">Live</button>
   </footer>
   <dialog id="shortcuts" aria-labelledby="shortcutTitle">
     <form method="dialog" class="row">

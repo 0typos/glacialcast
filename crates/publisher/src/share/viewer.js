@@ -280,12 +280,17 @@ function showPosition(at, oldest, now) {
   const delay = duration(now - at);
   const progress = 100 * (at - oldest) / Math.max(1, now - oldest);
   el('timeline').style.setProperty('--played', progress + '%');
+  slider.setAttribute('aria-valuetext', position + ' of ' + total);
+
+  // Changing the inline clocks would move the track under the pointer.
+  if (dragging) {
+    text('preview', position + '  ·  −' + delay);
+    return;
+  }
   text('time', position);
   text('total', total);
   text('behind', state.paused ? 'Paused' : '−' + delay);
-  el('behind').hidden = state.live && !dragging;
-  slider.setAttribute('aria-valuetext', position + ' of ' + total);
-  if (dragging) text('preview', position + '  ·  −' + delay);
+  el('behind').hidden = state.live;
 }
 
 let lastClock;
