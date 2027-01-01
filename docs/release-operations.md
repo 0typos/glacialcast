@@ -12,10 +12,14 @@ scripts/build-packages.sh
 packaging/verify-packages.sh
 ```
 
-The archive contains
-`gcpub`, `gcrelay`, `gcview`, configuration examples, operator documentation,
-and an SPDX SBOM. The direct sharing pages are built into `gcpub`. The
-native viewer's loopback gateway is built into `gcview`.
+The package build writes SHA-256 checksums. Sites that require signed
+RPMs must sign the packages before distribution and regenerate the
+checksums after signing.
+
+The archive contains `gcpub`, `gcrelay`, `gcview`, configuration examples,
+operator documentation and an SPDX SBOM. The direct sharing pages are
+built into `gcpub`. The native viewer's loopback gateway is built into
+`gcview`.
 
 ## Direct browser service
 

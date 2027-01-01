@@ -12,6 +12,9 @@ desktops need a ScreenCast portal with separate cursor metadata.
 
 From a directory containing one matching desktop package, run the command
 for your distribution. Use a build for your architecture and glibc version.
+Locally built RPMs are unsigned. If your system requires a signature, use
+a package signed by a trusted builder or [install from a trusted checkout
+or archive](#from-a-checkout-or-archive) under your own account.
 
 ```sh
 # Fedora
@@ -46,13 +49,21 @@ sudo apt install build-essential clang libclang-dev pkg-config libpipewire-0.3-d
 From the checkout root, check prerequisites and build the publisher.
 
 ```sh
-scripts/verify-prerequisites.sh
-cargo build --locked --release -p gcpub --target-dir target
-install -Dm755 target/release/gcpub "$HOME/.local/bin/gcpub"
+scripts/verify-prerequisites.sh &&
+  cargo build --locked --release -p gcpub --target-dir target &&
+  install -Dm755 target/release/gcpub "$HOME/.local/bin/gcpub"
 ```
 
-For an extracted release archive, skip the build and use
-`install -Dm755 bin/gcpub "$HOME/.local/bin/gcpub"` from the archive root.
+For a release archive, skip the build. In a directory with one archive
+and its matching checksum, verify the download, extract it and install
+the publisher.
+
+```sh
+sha256sum --check glacialcast-v*.tar.gz.sha256 &&
+  tar -xzf glacialcast-v*.tar.gz &&
+  cd glacialcast-v*/ &&
+  install -Dm755 bin/gcpub "$HOME/.local/bin/gcpub"
+```
 
 For either manual install, point the user unit at the local binary. Keep
 `$HOME/.local/bin` on your PATH in desktop and SSH sessions. If you have
