@@ -247,6 +247,7 @@ meter::-moz-meter-bar { background:var(--cyan) }
   #preview { left:50% }
 }
 @media (max-width:370px) {
+  .viewer header.bar { padding-inline:2px }
   #screens { --follow-width:44px }
   #screens button { padding-inline:5px }
   #screens button.active::before { left:0 }

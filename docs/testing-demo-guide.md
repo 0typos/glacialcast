@@ -31,30 +31,45 @@ device keys, decodes across a key rotation, and must stop decoding once revoked.
 ## Direct browser sharing
 
 The opt-in graphical gate uses a temporary home, a private bus and PipeWire
-server, three headless Mutter outputs, scripted Niri workspace events, Caddy
-on loopback and an isolated Chrome profile. It creates a temporary test CA
-only in that profile. The test needs Linux, uv, Python with PyGObject, GTK 4,
+server, three headless Mutter outputs, scripted Niri workspace events and
+Caddy on loopback. Only the temporary browser profile trusts the test CA.
+The test needs Linux, uv, Python with PyGObject, GTK 4,
 Cairo and dbus-python, dbus-broker, systemd tools, PipeWire, WirePlumber,
-Mutter, Caddy, NSS certutil, Chrome or Chromium, and the XDG portal and
+Mutter, Caddy, NSS certutil, and the XDG portal and
 permission-store executables under `/usr/libexec`. The temporary directory
 must support Linux `O_TMPFILE`.
 
+Build the publisher once. The default run uses Chrome or Chromium.
+
 ```sh
-cargo build --release --locked --bin gcpub
+cargo build --locked --release -p gcpub --target-dir target
 uv run --script scripts/verify-share.py
 ```
 
-Chrome decodes the SVG, ICO and home screen icons on the setup and viewer
-pages before approval.
+For Firefox, install Playwright's Firefox build once and run the same test.
+This run does not need Chrome. Each browser uses a fresh profile and checks
+the setup and viewer pages, including SVG, ICO and home screen icons.
 
-The gate sets picture quality and a 16 MiB playback budget in the desktop
-page, checks CLI status and starts sharing. A second setup page with unsaved
-edits must show the active settings. An emulated phone waits for approval,
-follows keyboard focus, pins a monitor, zooms, pans and hides both toolbars
-in portrait and landscape. It pauses across a redraw and rewinds. A later
+```sh
+uv run --with playwright playwright install firefox
+uv run --script scripts/verify-share.py --firefox
+```
+
+The gate checks that a failed systemd notification leaves no stale endpoint
+and a successful one permits an immediate `gcpub share status`. Opening the
+HTTPS site without an invitation must show **Invitation required**. The
+test sets picture quality and a 16 MiB playback budget on the desktop page,
+checks CLI status and starts sharing. A second setup page with unsaved
+edits must show the active settings. A touch-enabled viewport waits for
+approval, follows keyboard focus, pins a monitor, zooms and hides both
+toolbars in portrait and landscape. The tabs must fit at 320 pixels wide.
+Chrome also checks pinch zoom and one-finger pan using its DevTools protocol.
+The viewer pauses across a redraw and rewinds. A later
 viewer uses keyboard shortcuts to seek to the beginning while the first
-stays live. The gate requires more than 39 distinct visible pointer positions
-per second at 1 picture per second. Pausing a static picture must avoid
+stays live. With a marker redrawn at 20 Hz, the gate counts decoded
+pictures and visible cursor changes over three seconds. At 1 picture per
+second it requires 2–4 pictures and more than 39 distinct cursor positions
+per second. Pausing a static picture must avoid
 a duplicate request. The pointer hotspot must stay aligned after zooming.
 Revocation must clear the picture and Stop must close the unnamed file.
 

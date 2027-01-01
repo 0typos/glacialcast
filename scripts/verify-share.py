@@ -10,6 +10,7 @@ and D-Bus fixtures need the distribution's GI bindings, so run them through
 uv with the system interpreter outside the Playwright environment.
 """
 
+import argparse
 import contextlib
 import json
 import os
@@ -27,7 +28,7 @@ BINARY = ROOT / "target/release/gcpub"
 
 
 def fixture():
-    """Place a known color patch on each virtual monitor and change it once."""
+    """Draw a known color patch, then animate a marker during the cursor test."""
     import gi
 
     gi.require_version("Gtk", "4.0")
@@ -46,6 +47,9 @@ def fixture():
         ctx.move_to(220, 150)
         ctx.set_font_size(28)
         ctx.show_text(name)
+        if (home / "animate").exists():
+            ctx.rectangle(220 + int(time.monotonic() * 20) % 200, 220, 40, 40)
+            ctx.fill()
         (home / name).touch()
 
     def activate(app):
@@ -57,13 +61,21 @@ def fixture():
             window.fullscreen_on_monitor(monitor)
             window.present()
 
+            # One final damage event must reach the viewer even when the
+            # compositor sends nothing more before the sampling tick.
             def update(widget=area):
                 if not (home / "change").exists():
                     return True
                 widget.queue_draw()
                 return False
 
+            def animate(widget=area):
+                if (home / "animate").exists():
+                    widget.queue_draw()
+                return True
+
             GLib.timeout_add(20, update)
+            GLib.timeout_add(50, animate)
 
     app = Gtk.Application(application_id="org.glacialcast.Fixture")
     app.connect("activate", activate)
@@ -203,7 +215,40 @@ def terminate(process):
             process.wait(timeout=3)
 
 
-def run_gate(home, stack):
+def check_pinch_and_pan(phone, expect):
+    """Multi-touch injection uses the Chrome DevTools Protocol."""
+    touch = phone.context.new_cdp_session(phone)
+
+    def fingers(action, *coordinates):
+        touch.send(
+            "Input.dispatchTouchEvent",
+            {
+                "type": "touch" + action,
+                "touchPoints": [
+                    {"id": i, "x": x, "y": y} for i, (x, y) in enumerate(coordinates)
+                ],
+            },
+        )
+
+    # A fitted portrait can have space above and below it on a tall phone.
+    fitted = phone.locator("#screen").bounding_box()
+    fingers("Start", (145, 400), (245, 400))
+    fingers("Move", (95, 400), (295, 400))
+    fingers("End")
+    expect(
+        f"Math.abs(screenBox.clientHeight - {2 * fitted['height']}) <= 1 && "
+        f"Math.abs(screenBox.clientWidth - {2 * fitted['width']}) <= 1"
+    )
+    x = phone.locator("#screen").bounding_box()["x"]
+    fingers("Start", (185, 400))
+    fingers("Move", (240, 400))
+    fingers("End")
+    expect(f"screenBox.getBoundingClientRect().x > {x + 40}")
+    phone.locator("#fit").tap()
+    touch.detach()
+
+
+def run_gate(home, stack, firefox):
     from playwright.sync_api import sync_playwright
 
     runtime = home / "rt"
@@ -354,7 +399,12 @@ def run_gate(home, stack):
     spawn("caddy", "run", "--config", caddy)
     root = home / "data/caddy/pki/authorities/local/root.crt"
     wait(root.is_file, "ephemeral certificate")
-    for nss in (home / ".pki/nssdb", home / "data/pki/nssdb"):
+    profiles = (
+        [home / "firefox"]
+        if firefox
+        else [home / ".pki/nssdb", home / "data/pki/nssdb"]
+    )
+    for nss in profiles:
         nss.mkdir(mode=0o700, parents=True)
         command("certutil", "-d", "sql:" + str(nss), "-N", "--empty-password")
         command(
@@ -371,15 +421,26 @@ def run_gate(home, stack):
         )
 
     p = stack.enter_context(sync_playwright())
-    chrome = shutil.which("google-chrome") or shutil.which("chromium")
-    browser = p.chromium.launch(
-        headless=True,
-        executable_path=chrome,
-        chromium_sandbox=True,
-        env=env,
-        args=["--disable-background-networking", "--disable-sync", "--no-first-run"],
-    )
-    stack.callback(browser.close)
+    if firefox:
+        profile = p.firefox.launch_persistent_context(
+            profiles[0], headless=True, env=env
+        )
+        stack.callback(profile.close)
+        browser = profile.browser
+    else:
+        browser = p.chromium.launch(
+            headless=True,
+            executable_path=shutil.which("google-chrome") or shutil.which("chromium"),
+            chromium_sandbox=True,
+            env=env,
+            args=[
+                "--disable-background-networking",
+                "--disable-sync",
+                "--no-first-run",
+            ],
+        )
+        stack.callback(browser.close)
+    print(browser.browser_type.name, browser.version, flush=True)
     errors = []
 
     def new_page(**options):
@@ -406,6 +467,12 @@ def run_gate(home, stack):
         assert ["icon", "image/svg+xml", 64, 64] in icons, icons
         assert ["icon", "image/x-icon", 48, 48] in icons, icons
         assert ["apple-touch-icon", "", 180, 180] in icons, icons
+
+    guest = new_page()
+    guest.goto(origin)
+    guest.get_by_text("Invitation required").wait_for()
+    assert guest.locator("#screen").is_hidden()
+    guest.close()
 
     desktop = new_page()
     desktop.goto(f"http://127.0.0.1:{admin['port']}/#{admin['secret']}")
@@ -454,7 +521,7 @@ def run_gate(home, stack):
         json.dumps({"WorkspacesChanged": {"workspaces": workspaces}}).encode() + b"\n"
     )
     phone = new_page(
-        viewport={"width": 393, "height": 852}, is_mobile=True, has_touch=True
+        viewport={"width": 393, "height": 852}, is_mobile=not firefox, has_touch=True
     )
     frames = []
 
@@ -466,6 +533,7 @@ def run_gate(home, stack):
     phone.goto(link)
     check_icons(phone)
     phone.locator("#code").wait_for()
+    assert phone.url == origin + "/"
     code = phone.locator("#code").inner_text()
     desktop.get_by_text("Request " + code, exact=True).wait_for()
     desktop.get_by_role("button", name="Approve", exact=True).click()
@@ -491,36 +559,8 @@ def run_gate(home, stack):
     phone.locator("#fit").tap()
     expect("screenBox.clientHeight <= stage.clientHeight")
 
-    # Exercise native multi-touch and one-finger pan in this isolated browser.
-    touch = phone.context.new_cdp_session(phone)
-
-    def fingers(action, *coordinates):
-        touch.send(
-            "Input.dispatchTouchEvent",
-            {
-                "type": "touch" + action,
-                "touchPoints": [
-                    {"id": i, "x": x, "y": y} for i, (x, y) in enumerate(coordinates)
-                ],
-            },
-        )
-
-    # A fitted portrait can have space above and below it on a tall phone.
-    fitted = phone.locator("#screen").bounding_box()
-    fingers("Start", (145, 400), (245, 400))
-    fingers("Move", (95, 400), (295, 400))
-    fingers("End")
-    expect(
-        f"Math.abs(screenBox.clientHeight - {2 * fitted['height']}) <= 1 && "
-        f"Math.abs(screenBox.clientWidth - {2 * fitted['width']}) <= 1"
-    )
-    x = phone.locator("#screen").bounding_box()["x"]
-    fingers("Start", (185, 400))
-    fingers("Move", (240, 400))
-    fingers("End")
-    expect(f"screenBox.getBoundingClientRect().x > {x + 40}")
-    phone.locator("#fit").tap()
-    touch.detach()
+    if not firefox:
+        check_pinch_and_pan(phone, expect)
 
     # Both rows stay compact, with the full bar height available for touch.
     for width, height in [(320, 568), (568, 320), (393, 852)]:
@@ -638,17 +678,24 @@ def run_gate(home, stack):
     moving = phone.evaluate("state.screens.find(s=>s.pointer).name")
     phone.get_by_role("button", name=moving).click()
     phone.locator("#pointer").wait_for()
-    measured = phone.evaluate("""()=>new Promise(resolve=>{
+    expect("displayed === state.screens[selected].revision")
+
+    # Supply damage at 20 Hz. Only the selected screen's decoded pictures count.
+    (home / "animate").touch()
+    measured, pictures = phone.evaluate("""()=>new Promise(resolve=>{
         const p=document.getElementById('pointer'),start=performance.now();
-        let last,changes=0;
+        let last,changes=0,revision=displayed,pictures=0;
         function frame(now){
             if(!p.hidden && p.style.transform!==last){changes++;last=p.style.transform}
-            if(now-start>=3000)resolve(changes*1000/(now-start));
+            if(displayed!==revision){pictures++;revision=displayed}
+            if(now-start>=3000)resolve([changes*1000/(now-start),pictures]);
             else requestAnimationFrame(frame);
         }
         requestAnimationFrame(frame);
     })""")
     assert measured > 39, measured
+    # The measurement window can start or end mid-decode.
+    assert 2 <= pictures <= 4, pictures
     phone.locator("#pause").tap()
     expect("state.paused && !cursor.hidden")
     phone.locator("#zoomIn").tap()
@@ -665,7 +712,8 @@ def run_gate(home, stack):
     desktop.locator("#stats").wait_for(state="hidden")
     wait(lambda: not playback_files(), "stopping closed the temporary playback file")
     print(
-        f"PASS: approval, focus, pin, rewind, revoke, {measured:.1f} cursor changes/s at 1 picture/s"
+        f"PASS: approval, focus, pin, rewind, revoke, {measured:.1f} cursor changes/s, "
+        f"{pictures} pictures in 3 s at 1 picture/s"
     )
 
     # Exercise the portal FD path with the real broker. Only the chooser is
@@ -728,8 +776,15 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["chooser"]:
         portal_chooser()
     else:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument(
+            "--firefox",
+            action="store_true",
+            help="run in Playwright Firefox without the Chrome-only pinch and pan test",
+        )
+        args = parser.parse_args()
         with (
             tempfile.TemporaryDirectory() as directory,
             contextlib.ExitStack() as stack,
         ):
-            run_gate(Path(directory), stack)
+            run_gate(Path(directory), stack, args.firefox)
