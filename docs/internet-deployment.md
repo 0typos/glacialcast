@@ -30,24 +30,37 @@ buffering. The viewer backend accepts loopback, private IPv4, shared
 address space and IPv6 unique-local addresses. The proxy must enforce the
 actual network allowlist. Restricting the site only by DNS is insufficient.
 
-The packaged user unit is `glacialcast-share.service`. For a manual
-installation, install `gcpub` at `/usr/local/bin/gcpub` and the supplied
-unit under `~/.config/systemd/user/`, then run
-`systemctl --user daemon-reload`. Enable the unit as the desktop user.
-For a different backend port, override its ExecStart to run
+### Install the desktop service
+
+The `gcpub` package includes `glacialcast-share.service`. If you installed
+the package, skip the build and installation commands below.
+
+For a manual installation from a source checkout, build only the publisher.
+The supplied user unit runs `/usr/local/bin/gcpub`. From a release archive,
+skip the build and use `bin/gcpub` in place of `target/release/gcpub`.
+
+```sh
+cargo build --release --locked --bin gcpub
+sudo install -Dm755 target/release/gcpub /usr/local/bin/gcpub
+install -Dm644 deploy/glacialcast-share.service ~/.config/systemd/user/glacialcast-share.service
+systemctl --user daemon-reload
+```
+
+Enable the unit as the desktop user in the graphical session.
+For a different backend port, override the unit's `ExecStart` to run
 `gcpub share serve --port PORT` and change the proxy upstream to match.
 
 ```sh
 systemctl --user enable --now glacialcast-share.service
-gcpub share set --origin https://desk.example --all-monitors --fps 1
-gcpub share set --auto-approve 192.168.1.0/24
-gcpub share start
 ```
 
-The optional last subnet setting lets LAN invitees join automatically
-while VPN browsers still wait for approval. A port-forwarding or NAT rule
-that merges those addresses defeats the distinction. Leave the setting
-off if this applies. Settings are editable only while idle.
+On first setup, wait for `gcpub share status` to report `Idle`. Use
+`gcpub share ui` on the desktop or the [CLI over SSH](../README.md#control-the-service-over-ssh).
+
+To let LAN invitees join automatically while VPN browsers wait for
+approval, configure the LAN subnet while idle. For the example above,
+use `gcpub share set --auto-approve 192.168.1.0/24`. Leave automatic
+approval off if port forwarding or NAT makes the addresses indistinguishable.
 
 Playback defaults to memory only. To use temporary disk space, open
 **Playback** in `gcpub share ui` or run

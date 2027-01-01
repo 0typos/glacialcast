@@ -1,14 +1,13 @@
-//! GlacialCast native Wayland capture publisher.
+//! GlacialCast Wayland publisher for direct browser sharing and native relay streaming.
 //!
-//! The client captures a portal/PipeWire or deterministic test source, samples
-//! video at a deliberately low cadence, and processes cursor metadata on an
-//! independent higher-rate timeline. It encrypts and signs native H.264 and
-//! cursor objects before publishing them through a mutually authenticated
-//! Noise XX connection.
+//! `gcpub share` controls the desktop service. It serves low-rate JPEG pictures,
+//! independent cursor updates and bounded playback to invited LAN or VPN browsers
+//! through a local HTTPS proxy.
 //!
-//! Capture buffers remain leased until CPU or DMA-BUF conversion is complete.
-//! The relay receives neither content keys nor plaintext pixels or cursor
-//! contents.
+//! The native publisher captures a portal/PipeWire or deterministic test source.
+//! It encrypts and signs H.264 and cursor objects before publishing them over
+//! Noise XX. The relay receives neither content keys nor plaintext media.
+//! Both paths keep capture buffers leased until CPU or DMA-BUF conversion completes.
 
 #![deny(missing_docs)]
 
@@ -112,7 +111,16 @@ struct CaptureSource {
 }
 
 #[derive(Debug, Parser)]
-#[command(version, after_help = "Direct browser sharing: gcpub share --help")]
+#[command(
+    version,
+    about = "Direct browser sharing on your LAN or VPN
+  gcpub share ui        Open settings and approve viewers on the desktop
+  gcpub share start     Start sharing and print the private link
+  gcpub share status    Show the current link and viewer requests
+  gcpub share --help    List all sharing commands
+
+Native relay publishing"
+)]
 struct Args {
     /// Configuration file. Without it the standard locations are searched:
     /// `$XDG_CONFIG_HOME/glacialcast/client.toml`, `/etc/glacialcast/client.toml`,
@@ -298,12 +306,12 @@ impl PortalCursorMode {
     }
 }
 
-/// Parses the process configuration and runs the capture publisher.
+/// Runs a direct sharing command, a native viewer grant command or the native publisher.
 ///
-/// This is the installed binary's entry point. The publisher detaches into the
-/// background unless `--foreground` is given. It returns after a requested
-/// daemon-management action, clean shutdown, or a fatal configuration,
-/// capture, encoding, or transport error.
+/// `gcpub share serve` stays in the foreground and starts idle. Without a
+/// subcommand the native publisher detaches unless `--foreground` is given.
+/// The native publisher returns after a daemon-management action, clean
+/// shutdown, or a fatal configuration, capture, encoding, or transport error.
 pub fn run() -> Result<()> {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "share") {
         return share::run();
@@ -5571,6 +5579,7 @@ fn hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::error::ErrorKind;
     use uuid::Uuid;
 
     #[test]
@@ -5623,6 +5632,19 @@ mod tests {
             ]),
             Some(DRM_FORMAT_MOD_LINEAR)
         );
+    }
+
+    #[test]
+    fn publisher_help_shows_browser_sharing_before_native_options() {
+        for flag in ["-h", "--help"] {
+            let help = Args::try_parse_from(["gcpub", flag]).unwrap_err();
+            assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+            let text = help.to_string();
+            let (intro, _) = text.split_once("--ingest-addr").expect("native options");
+            for command in ["gcpub share ui", "gcpub share --help"] {
+                assert!(intro.contains(command), "{flag} should lead with {command}");
+            }
+        }
     }
 
     #[test]

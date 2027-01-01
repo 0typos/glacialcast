@@ -5,8 +5,18 @@ reproducible archive with `scripts/build-release.sh`. Build installable Debian
 and RPM packages with `scripts/build-packages.sh` and inspect them with
 `packaging/verify-packages.sh`. The archive contains
 `gcpub`, `gcrelay`, `gcview`, configuration examples, operator documentation,
-and an SPDX SBOM. The browser gateway's page is compiled into `gcview`; the
-archive contains no separate browser assets and no offline viewer.
+and an SPDX SBOM. The direct sharing pages are built into `gcpub`. The
+native viewer's loopback gateway is built into `gcview`.
+
+## Direct browser service
+
+Install the client package or follow the [manual installation steps](internet-deployment.md#install-the-desktop-service).
+The desktop runs `glacialcast-share.service` behind its local HTTPS proxy.
+Viewers need only a browser. Before upgrading, check `gcpub share status`
+and let any active share finish. Restarting the service invalidates the
+current link and clears playback. Settings survive the restart.
+
+## Native relay and devices
 
 Deploy the relay first. Preserve its Noise identity and data directory, install
 the new `relay.toml`, and verify both listeners. A relay upgraded from a

@@ -51,7 +51,7 @@ NODE
 
 for expected in LICENSE README.md SECURITY.md SBOM.spdx.json \
   deploy/gcpub.service deploy/gcrelay.service deploy/glacialcast-share.service \
-  docs/architecture.md docs/compatibility.md docs/internet-deployment.md \
+  docs/architecture.md docs/compatibility.md docs/internet-deployment.md docs/native-streaming.md \
   docs/release-operations.md docs/support-matrix.md docs/testing-demo-guide.md \
   packaging/client.toml.example packaging/share.toml.example \
   packaging/server.toml.example; do

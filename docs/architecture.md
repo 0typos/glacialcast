@@ -2,12 +2,13 @@
 
 ## Product contract
 
-GlacialCast supports direct browser sharing and native encrypted streaming.
-It ships three Linux programs.
+For a private LAN or VPN, `gcpub share` serves invited browsers directly
+through a local HTTPS proxy. The desktop runs one idle user service until
+the presenter starts sharing. Each browser can watch a screen and rewind
+independently.
 
-- `gcpub` captures and publishes screens and authorizes viewer devices;
-- `gcrelay` stores and forwards opaque encrypted streams;
-- `gcview` discovers and displays one or more streams.
+In [native streaming](native-streaming.md), `gcpub` publishes encrypted
+streams through `gcrelay` to trusted `gcview` devices.
 
 The first native release is video-only and view-only. It targets Wayland first,
 supports X11 viewing where the host stack permits it, and carries H.264 Annex-B
@@ -15,11 +16,11 @@ access units. Audio, remote input, portable/offline playback, relay clustering,
 and federation are outside the 1.0 contract. The native viewer's loopback
 gateway and direct browser sharing have different trust boundaries.
 
-The publisher uses the XDG Desktop Portal and PipeWire, samples changed video
-at a low rate, encodes H.264, and publishes cursor changes with the next
-encoded frame and the full cursor state with each key group's first frame. The
-relay keeps history bounded by age and bytes. A native
-viewer can seek through retained history and return to live playback.
+The native publisher uses the XDG Desktop Portal and PipeWire. It samples
+changed video at a low rate, encodes H.264 and publishes cursor changes
+with the next encoded frame. Each key group's first frame carries the full
+cursor state. The relay bounds history by age and bytes. A native viewer
+can seek through retained history and return to live playback.
 
 ## Direct browser service
 
