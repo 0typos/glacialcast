@@ -258,6 +258,27 @@ pub(super) async fn serve(profile: ConnectionProfile, address: SocketAddr) -> Re
 fn router(gateway: Arc<Gateway>) -> Router {
     Router::new()
         .route("/", get(page))
+        .route(
+            "/favicon.ico",
+            get((
+                [(header::CONTENT_TYPE, "image/x-icon")],
+                include_bytes!("../../../assets/favicon.ico").as_slice(),
+            )),
+        )
+        .route(
+            "/favicon.svg",
+            get((
+                [(header::CONTENT_TYPE, "image/svg+xml")],
+                include_bytes!("../../../assets/favicon.svg").as_slice(),
+            )),
+        )
+        .route(
+            "/apple-touch-icon.png",
+            get((
+                [(header::CONTENT_TYPE, "image/png")],
+                include_bytes!("../../../assets/apple-touch-icon.png").as_slice(),
+            )),
+        )
         .route("/live", get(live))
         .layer(middleware::from_fn_with_state(gateway.clone(), guard))
         .with_state(gateway)
@@ -379,9 +400,11 @@ fn follow_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
+        time::timeout,
     };
 
     fn local() -> SocketAddr {
@@ -409,17 +432,21 @@ mod tests {
 
     /// Sends raw request text and returns the response head.
     async fn response_head(address: SocketAddr, request: &str) -> String {
-        let mut stream = TcpStream::connect(address).await.unwrap();
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut response = Vec::new();
-        let mut chunk = [0; 1024];
-        while !response.windows(4).any(|window| window == b"\r\n\r\n") {
-            match stream.read(&mut chunk).await.unwrap() {
-                0 => break,
-                read => response.extend_from_slice(&chunk[..read]),
+        timeout(Duration::from_secs(5), async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            let mut chunk = [0; 1024];
+            while !response.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk).await.unwrap() {
+                    0 => break,
+                    read => response.extend_from_slice(&chunk[..read]),
+                }
             }
-        }
-        String::from_utf8_lossy(&response).to_ascii_lowercase()
+            String::from_utf8_lossy(&response).to_ascii_lowercase()
+        })
+        .await
+        .expect("gateway response timed out")
     }
 
     #[test]
@@ -494,6 +521,7 @@ mod tests {
         let foreign = [
             format!("GET /live HTTP/1.1\r\nHost: attacker.example:{port}\r\n\r\n"),
             format!("GET / HTTP/1.1\r\nHost: attacker.example:{port}\r\n\r\n"),
+            format!("GET /favicon.svg HTTP/1.1\r\nHost: attacker.example:{port}\r\n\r\n"),
             format!(
                 "GET /live HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
                 port.wrapping_add(1)
@@ -525,6 +553,27 @@ mod tests {
                 "{host} must be served, got {head:?}"
             );
             assert!(head.contains("x-frame-options: deny"));
+            assert!(head.contains("cross-origin-resource-policy: same-origin"));
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_icons_are_served_with_image_types() {
+        let address = listening_gateway().await;
+        for (path, mime) in [
+            ("/favicon.ico", "image/x-icon"),
+            ("/favicon.svg", "image/svg+xml"),
+            ("/apple-touch-icon.png", "image/png"),
+        ] {
+            assert!(PAGE.contains(&format!(r#"href="{path}""#)));
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+            let head = response_head(address, &request).await;
+            assert!(head.starts_with("http/1.1 200"), "{path}");
+            assert!(
+                head.contains(&format!("content-type: {mime}\r\n")),
+                "{path}"
+            );
             assert!(head.contains("cross-origin-resource-policy: same-origin"));
         }
     }

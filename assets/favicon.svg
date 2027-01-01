@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>GlacialCast</title>
+  <defs>
+    <linearGradient id="polar" x1="0" y1="0" x2=".9" y2="1">
+      <stop stop-color="#c8fff3"/>
+      <stop offset=".4" stop-color="#43ffe3"/>
+      <stop offset="1" stop-color="#14baff"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="#061829"/>
+  <path fill="url(#polar)" d="M32 4 56 18v28L32 60 8 46V18z"/>
+  <path fill="#e6fff9" d="M32 4 25 19 8 18z"/>
+  <path fill="#92fff4" d="m32 4 24 14-31 1z"/>
+  <path fill="#30dfca" d="M8 18 25 19 8 46z"/>
+  <path fill="#009edb" d="m8 46 17-1 7 15z"/>
+  <path fill="#4690ff" d="m56 18 0 28-11-14z"/>
+  <path fill="#506aff" d="M25 45 45 32l11 14-24 14z"/>
+  <path fill="#8d66ff" d="m56 46-24 14 13-28z"/>
+  <path fill="#061829" d="M24 18 47 32 24 46z"/>
+</svg>

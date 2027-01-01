@@ -370,8 +370,28 @@ def run_gate(home, stack):
         page.on("pageerror", lambda error: errors.append(str(error)))
         return page
 
+    def check_icons(page):
+        icons = page.evaluate("""async () => {
+            const links = document.querySelectorAll('link[rel=icon],link[rel=apple-touch-icon]');
+            const icons = Promise.all([...links].map(async link => {
+                const image = new Image();
+                image.src = link.href;
+                await image.decode();
+                return [link.rel, link.type, image.naturalWidth, image.naturalHeight];
+            }));
+            let timer;
+            const deadline = new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('Icon decode timed out')), 5000);
+            });
+            return Promise.race([icons, deadline]).finally(() => clearTimeout(timer));
+        }""")
+        assert ["icon", "image/svg+xml", 64, 64] in icons, icons
+        assert ["icon", "image/x-icon", 48, 48] in icons, icons
+        assert ["apple-touch-icon", "", 180, 180] in icons, icons
+
     desktop = new_page()
     desktop.goto(f"http://127.0.0.1:{admin['port']}/#{admin['secret']}")
+    check_icons(desktop)
     desktop.locator("#origin").fill(origin)
     assert desktop.locator("#ram").is_checked()
     assert desktop.locator("#diskSize").is_disabled()
@@ -426,6 +446,7 @@ def run_gate(home, stack):
 
     phone.on("request", count_frames)
     phone.goto(link)
+    check_icons(phone)
     phone.locator("#code").wait_for()
     code = phone.locator("#code").inner_text()
     desktop.get_by_text("Request " + code, exact=True).wait_for()

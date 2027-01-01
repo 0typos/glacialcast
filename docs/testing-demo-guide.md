@@ -44,6 +44,9 @@ cargo build --release --locked --bin gcpub
 uv run --script scripts/verify-share.py
 ```
 
+Chrome decodes the SVG, ICO and home screen icons on the setup and viewer
+pages before approval.
+
 The gate sets picture quality and a 16 MiB playback budget in the desktop
 page, checks CLI status and starts sharing. A second setup page with unsaved
 edits must show the active settings. An emulated phone waits for approval,

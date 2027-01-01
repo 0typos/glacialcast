@@ -380,7 +380,27 @@ async fn protect(request: axum::extract::Request, next: Next) -> Response {
 fn site(page: &'static str, javascript: &'static str) -> Router<Arc<Service>> {
     Router::new()
         .route("/", get(move || async move { Html(page) }))
-        .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/favicon.ico",
+            get((
+                [(header::CONTENT_TYPE, "image/x-icon")],
+                include_bytes!("../../../../assets/favicon.ico").as_slice(),
+            )),
+        )
+        .route(
+            "/favicon.svg",
+            get((
+                [(header::CONTENT_TYPE, "image/svg+xml")],
+                include_bytes!("../../../../assets/favicon.svg").as_slice(),
+            )),
+        )
+        .route(
+            "/apple-touch-icon.png",
+            get((
+                [(header::CONTENT_TYPE, "image/png")],
+                include_bytes!("../../../../assets/apple-touch-icon.png").as_slice(),
+            )),
+        )
         .route(
             "/app.js",
             get(move || async move { ([(header::CONTENT_TYPE, "text/javascript")], javascript) }),
