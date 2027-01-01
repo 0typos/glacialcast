@@ -49,6 +49,17 @@ while VPN browsers still wait for approval. A port-forwarding or NAT rule
 that merges those addresses defeats the distinction. Leave the setting
 off if this applies. Settings are editable only while idle.
 
+Playback defaults to memory only. To use temporary disk space, open
+**Playback** in `gcpub share ui` or run
+`gcpub share set --playback-disk-mib 2048` for a 2 GiB limit across all
+screens. Use `0` to switch back. Choose a limit that leaves room for other
+applications. The file grows as screens change. It requires a writable
+filesystem with Linux `O_TMPFILE` support under
+`$XDG_STATE_HOME/glacialcast-share` (default `~/.local/state/glacialcast-share`).
+If opening fails, the service stays idle. A write failure ends sharing.
+Use `gcpub share status` to check usage and retained time. See the
+[storage precautions](../SECURITY.md#direct-browser-sharing).
+
 ## Native relay
 
 Expose the two native TCP listeners directly or through a TCP load balancer:

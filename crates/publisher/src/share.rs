@@ -17,6 +17,7 @@ use tokio::{net::TcpStream, time::timeout};
 use zbus::{Connection, OwnedObjectPath, Proxy, Variant};
 
 mod access;
+mod archive;
 mod capture;
 mod history;
 mod service;
@@ -98,6 +99,18 @@ struct Update {
     /// Maximum pictures per second per screen, 0.5 to 15. Default 1.
     #[arg(long, value_parser = crate::parse_update_rate)]
     fps: Option<f64>,
+
+    /// Longest picture edge in pixels (320–4096). Never upscale. Default 2560.
+    #[arg(long)]
+    max_edge: Option<u32>,
+
+    /// JPEG quality (1–100). Higher values preserve more detail. Default 85.
+    #[arg(long)]
+    jpeg_quality: Option<u8>,
+
+    /// Maximum temporary disk space for this share in MiB. 0 keeps playback in memory.
+    #[arg(long, value_name = "MIB")]
+    playback_disk_mib: Option<u32>,
 
     /// Invitees on this private IPv4 subnet join automatically, or 'off'.
     #[arg(long, value_name = "CIDR|off")]

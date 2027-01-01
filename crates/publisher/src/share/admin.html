@@ -3,48 +3,86 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>GlacialCast · Screen sharing</title>
+  <meta name="theme-color" content="#0b1119">
+  <title>GlacialCast · Publisher</title>
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
 </head>
 <body class="admin">
   <header class="bar">
     <div class="brand"><svg viewBox="0 0 32 28" aria-hidden="true"><path fill="currentColor" d="M0 26 14 2l6 10-4 7-3-5-7 12zM11 26l11-18 10 18h-7l-3-6-4 6z"/></svg>GlacialCast</div>
-    <span class="muted">Desktop controls</span>
+    <span class="local"><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 10V7a6 6 0 0 1 12 0v3M6 10h12q2 0 2 2v7q0 2-2 2H6q-2 0-2-2v-7q0-2 2-2Zm6 4v3"/></svg>Local controls</span>
   </header>
   <main>
-    <div class="row title"><h1>Screen sharing</h1><span id="state" role="status">Connecting…</span></div>
-    <div class="panels">
-      <section>
-        <h2>Screen settings</h2>
-        <form id="settings">
-          <fieldset id="fields" disabled>
-            <div class="fields">
-              <label>Viewer address<input id="origin" type="url" placeholder="https://desk.example" required autocomplete="off"></label>
-              <label>FPS<input id="fps" type="number" step="any" min="0.5" max="15" value="1" required></label>
-            </div>
-            <div><span id="choose">Screens</span><div id="outputs" role="group" aria-labelledby="choose"></div></div>
-            <label>Auto-approve on LAN<input id="lan" placeholder="Off" autocomplete="off" spellcheck="false"></label>
-          </fieldset>
-          <p id="explain" class="muted"></p>
-          <div class="row actions">
-            <button id="save" type="submit" disabled>Save settings</button>
-            <button id="toggle" class="primary" type="button" disabled>Start sharing</button>
-          </div>
-        </form>
-      </section>
-      <section>
-        <h2>Viewer access</h2>
-        <p id="empty" class="muted">Start sharing to create a private invitation.</p>
-        <div id="invitation" hidden>
-          <div class="row"><span id="address"></span><button id="copy">Copy link</button></div>
-          <p class="muted">Anyone admitted can rewind the current share, including time before they joined.</p>
-          <div id="viewers" aria-live="polite"></div>
-        </div>
-      </section>
+    <div class="row title">
+      <div class="row"><h1>Screen sharing</h1><span id="state" role="status">Connecting…</span></div>
+      <div class="actions">
+        <button id="save" form="settings" type="submit" disabled>Save settings</button>
+        <button id="toggle" class="primary" type="button" disabled><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7z"/></svg><span id="toggleText">Start sharing</span></button>
+      </div>
     </div>
-    <p id="notice" role="status"></p>
     <p id="error" role="alert"></p>
+    <p id="notice" role="status"></p>
+    <div class="panels">
+      <form id="settings">
+        <fieldset id="fields" disabled>
+          <section>
+            <h2><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM12 17v4M8 21h8"/></svg>Screens</h2>
+            <div id="outputs" role="group" aria-label="Screens to share"></div>
+            <div class="fields">
+              <label>Frame rate<span class="unit"><input id="fps" type="number" step="any" min="0.5" max="15" value="1" required><span>fps</span></span></label>
+              <label>Longest edge<span class="unit"><input id="edge" type="number" min="320" max="4096" value="2560" required><span>px</span></span></label>
+              <label>JPEG quality<span class="unit"><input id="quality" type="number" min="1" max="100" value="85" required><span>/ 100</span></span></label>
+            </div>
+            <p class="muted" id="explain">The pointer moves independently of the frame rate.</p>
+          </section>
+          <section>
+            <h2><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 1.5 6M3 5v6h6m3-4v6l3 2"/></svg>Playback</h2>
+            <div class="storage" role="radiogroup" aria-label="Playback storage">
+              <label><input type="radio" id="ram" name="storage" checked>Memory only</label>
+              <label><input type="radio" id="disk" name="storage">Temporary disk</label>
+            </div>
+            <div id="diskOptions" class="row" hidden>
+              <label for="diskSize">Maximum disk space</label>
+              <div class="size">
+                <input type="number" id="diskSize" step="any" min="0.0009765625" value="2" required disabled>
+                <select id="diskUnit" aria-label="Disk space unit"><option value="1024">GiB</option><option value="1">MiB</option></select>
+              </div>
+            </div>
+            <p class="muted" id="retention">Up to 1 GiB in memory. The oldest changes drop off first.</p>
+            <p class="muted">Viewers can rewind to before they joined. Stopping clears playback for everyone.</p>
+          </section>
+          <section>
+            <h2><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3.5 5v6c0 5 3.5 9 8.5 11 5-2 8.5-6 8.5-11V5zM8 12l3 3 5-6"/></svg>Access</h2>
+            <div class="network">
+              <label>Viewer address<input id="origin" type="url" autocomplete="off" placeholder="https://desk.example" required></label>
+              <label>Auto-approve on LAN<input id="lan" autocomplete="off" placeholder="192.168.1.0/24" aria-describedby="lanHint"></label>
+            </div>
+            <p class="muted" id="lanHint">Enter a trusted private subnet or leave blank to approve every request. Everyone needs an invitation.</p>
+          </section>
+        </fieldset>
+      </form>
+      <aside>
+        <section class="summary">
+          <h2><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2m3 6a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"/></svg>Invitation</h2>
+          <p class="muted" id="empty">Start sharing to create a private viewer link.</p>
+          <div id="invitation" hidden>
+            <div id="address"></div>
+            <button id="copy" type="button" class="primary"><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 9h10v12H10zM14 6V3H4v12h3"/></svg>Copy link</button>
+          </div>
+        </section>
+        <section id="stats" hidden>
+          <div class="row"><h2>Playback usage</h2><span id="retained"></span></div>
+          <div class="row consumption"><span id="medium"></span><span id="amount"></span></div>
+          <meter id="usage" aria-label="Storage used" min="0" max="1" value="0"></meter>
+          <p class="muted" id="details"></p>
+        </section>
+        <section>
+          <div class="row"><h2><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 21v-2a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v2m20 0v-2a5 5 0 0 0-4-5m-2-11a4 4 0 0 1 0 8M12.5 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0Z"/></svg>Viewers</h2><span id="count">0</span></div>
+          <div id="viewers" aria-live="polite">No viewers connected.</div>
+        </section>
+      </aside>
+    </div>
   </main>
 </body>
 </html>

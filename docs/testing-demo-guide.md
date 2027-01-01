@@ -36,22 +36,30 @@ on loopback and an isolated Chrome profile. It creates a temporary test CA
 only in that profile. The test needs Linux, uv, Python with PyGObject, GTK 4,
 Cairo and dbus-python, dbus-broker, systemd tools, PipeWire, WirePlumber,
 Mutter, Caddy, NSS certutil, Chrome or Chromium, and the XDG portal and
-permission-store executables under `/usr/libexec`.
+permission-store executables under `/usr/libexec`. The temporary directory
+must support Linux `O_TMPFILE`.
 
 ```sh
 cargo build --release --locked --bin gcpub
 uv run --script scripts/verify-share.py
 ```
 
-The gate launches the desktop page, saves the viewer origin, starts sharing,
-matches the phone's code, checks both portrait and landscape picture content,
-switches keyboard focus, pins a screen, pauses across a single redraw and
-rewinds. A second browser seeks to the beginning while the first stays
-live. The gate requires more than 39 distinct visible pointer positions per
-second at 1 picture per second and checks that revocation clears the image.
-It restarts the service idle, then uses the XDG desktop portal with a test
-chooser to grant two real PipeWire streams in one session. Removing the
-sources must end viewing and reject the old invitation.
+The gate sets picture quality and a 16 MiB playback budget in the desktop
+page, checks CLI status and starts sharing. A second setup page with unsaved
+edits must show the active settings. An emulated phone waits for approval,
+follows keyboard focus, pins a monitor, zooms, pans and hides both toolbars
+in portrait and landscape. It pauses across a redraw and rewinds. A later
+viewer uses keyboard shortcuts to seek to the beginning while the first
+stays live. The gate requires more than 39 distinct visible pointer positions
+per second at 1 picture per second. Pausing a static picture must avoid
+a duplicate request. The pointer hotspot must stay aligned after zooming.
+Revocation must clear the picture and Stop must close the unnamed file.
+
+After an idle restart the gate checks that the disk setting persisted,
+switches to memory only and uses the XDG desktop portal with a test chooser
+to grant two real PipeWire streams in one session. Both orientations must
+respect the configured longest edge. Removing the sources must end viewing
+and reject the old invitation.
 The host's own Niri, screen lock, GPU readback, mobile browser and network
 policy still need separate checks.
 

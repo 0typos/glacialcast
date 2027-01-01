@@ -34,6 +34,7 @@ use super::{
     Action, CONTROL_LIMIT, Control,
     access::{Admission, Audience, Browser, Settings, matches_secret},
     capture::{self, Capture, Feed},
+    history::Playback,
     secret, viewer,
 };
 
@@ -69,6 +70,7 @@ struct Status {
     link: Option<String>,
     focused: Option<String>,
     viewers: Vec<Browser>,
+    playback: Option<Playback>,
     error: Option<String>,
 }
 
@@ -88,6 +90,29 @@ impl Status {
             "  |  127.0.0.1:{}  |  {} fps  |  {origin}",
             self.port, self.settings.fps
         );
+        let _ = write!(
+            text,
+            "\nPictures   {} px max edge  |  JPEG quality {}",
+            self.settings.max_edge, self.settings.jpeg_quality
+        );
+        if self.settings.playback_disk_mib == 0 {
+            text.push_str("\nPlayback   Memory only");
+        } else {
+            let _ = write!(
+                text,
+                "\nPlayback   Temporary disk  |  {} MiB max",
+                self.settings.playback_disk_mib
+            );
+        }
+        if let Some(usage) = &self.playback {
+            let _ = write!(
+                text,
+                "  |  {} s retained  |  {} bytes on disk  |  ~{} bytes in memory",
+                usage.retained_ms / 1000,
+                usage.disk_bytes,
+                usage.memory_bytes
+            );
+        }
         let auto: String = self
             .settings
             .auto_approve
@@ -145,12 +170,20 @@ impl Service {
                 scene: None,
                 tasks: JoinSet::new(),
             };
+            let state_dir = self
+                .path
+                .parent()
+                .context("missing settings directory")?
+                .to_owned();
             let service = Arc::downgrade(self);
             share.tasks.spawn(async move {
-                let result = timeout(Duration::from_secs(120), Capture::open(&settings))
-                    .await
-                    .context("screen selection timed out")
-                    .and_then(|r| r);
+                let result = timeout(
+                    Duration::from_secs(120),
+                    Capture::open(&settings, state_dir),
+                )
+                .await
+                .context("screen selection timed out")
+                .and_then(|r| r);
                 let Some(service) = service.upgrade() else {
                     return;
                 };
@@ -260,6 +293,7 @@ impl Service {
                     .focused
                     .map(|i| s.latest().screens[i].name.clone())
             }),
+            playback: scene.as_ref().map(|s| s.playback(now)),
             viewers: share
                 .into_iter()
                 .flat_map(|s| &s.audience.browsers)
@@ -425,7 +459,6 @@ pub(super) async fn serve(port: u16) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::share::capture::{Scene, Screen};
     use axum::{body::to_bytes, extract::Path};
     use futures_util::StreamExt;
     use serde_json::Value;
@@ -441,16 +474,10 @@ mod tests {
             auto_approve: Some("192.168.1.0/24".to_owned().try_into().unwrap()),
             ..Default::default()
         };
-        let screen = Arc::new(Screen {
-            name: "DP-3".to_string(),
-            revision: 1,
-            picture: Bytes::from_static(b"picture"),
-            pointer: None,
-        });
-        let scene = Feed::new(Scene {
-            screens: vec![screen],
-            focused: Some(0),
-        });
+        let scene = Feed::new(
+            vec![("DP-3".to_owned(), Bytes::from_static(b"picture"))],
+            None,
+        );
         Arc::new(Service {
             control: Control {
                 port: 8880,
@@ -613,6 +640,69 @@ mod tests {
                 .unwrap_err(),
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    async fn disk_replay_checks_the_grant_again_after_waiting_for_the_file() {
+        use crate::share::archive::Archive;
+        use std::{num::NonZeroU64, pin::pin};
+
+        let service = service();
+        let state = || State(service.clone());
+        let disk = Archive::open(&env::temp_dir(), NonZeroU64::new(8).unwrap()).unwrap();
+        let feed = Feed::new(
+            vec![("DP-3".into(), Bytes::from_static(b"initial"))],
+            Some(disk),
+        );
+        service.desk.lock().unwrap().share.as_mut().unwrap().scene = Some(feed.clone());
+        let open = viewer::watch(state(), headers(LAN, "invite"))
+            .await
+            .unwrap();
+        let mut frames = open.into_body().into_data_stream();
+        let grant: Value = serde_json::from_slice(&frames.next().await.unwrap().unwrap()).unwrap();
+        let key = grant["key"].as_str().unwrap();
+        let fetch = |revision| viewer::picture(state(), Path((0, revision)), headers(LAN, key));
+
+        feed.publish(0, Bytes::from_static(b"initial"))
+            .await
+            .unwrap();
+        assert_eq!(
+            service.status().await.unwrap().playback.unwrap().disk_bytes,
+            0
+        );
+        feed.publish(0, Bytes::from_static(b"oversized"))
+            .await
+            .unwrap();
+        let replay = fetch(1).await.unwrap().into_body();
+        assert_eq!(to_bytes(replay, 32).await.unwrap(), "initial");
+        let usage = service.status().await.unwrap().playback.unwrap();
+        assert_eq!((usage.disk_bytes, usage.retained_disk_bytes), (7, 7));
+
+        // Hold just the disk queue. A pending request must not prevent a live
+        // read, lock out controls or outlive a concurrent revocation.
+        let lock = feed.archive.as_ref().unwrap().lock().await;
+        let mut pending = pin!(fetch(1));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(
+            to_bytes(fetch(2).await.unwrap().into_body(), 32)
+                .await
+                .unwrap(),
+            "oversized"
+        );
+        service
+            .command(Action::Revoke { code: 123456 })
+            .await
+            .unwrap();
+        drop(lock);
+        assert_eq!(pending.await.unwrap_err(), StatusCode::FORBIDDEN);
+
+        // An oversized previous image cannot leave a hole in the timeline.
+        feed.publish(0, Bytes::from_static(b"new")).await.unwrap();
+        let history = feed.history.lock().unwrap();
+        assert!(history.picture(0, 1).is_none());
+        assert!(history.picture(0, 2).is_none());
+        assert_eq!(history.live(0), "new");
+        assert_eq!(history.playback(Instant::now()).retained_disk_bytes, 0);
     }
 
     #[tokio::test]

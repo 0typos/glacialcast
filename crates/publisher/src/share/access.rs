@@ -73,6 +73,23 @@ pub(super) struct Settings {
     pub outputs: Vec<String>,
     pub fps: f64,
     pub auto_approve: Option<Lan>,
+
+    #[serde(default = "default_edge")]
+    pub max_edge: u32,
+
+    #[serde(default = "default_quality")]
+    pub jpeg_quality: u8,
+
+    #[serde(default)]
+    pub playback_disk_mib: u32,
+}
+
+fn default_edge() -> u32 {
+    2560
+}
+
+fn default_quality() -> u8 {
+    85
 }
 
 impl Default for Settings {
@@ -82,11 +99,18 @@ impl Default for Settings {
             outputs: Vec::new(),
             fps: 1.0,
             auto_approve: None,
+            max_edge: default_edge(),
+            jpeg_quality: default_quality(),
+            playback_disk_mib: 0,
         }
     }
 }
 
 impl Settings {
+    pub fn disk_limit(&self) -> u64 {
+        u64::from(self.playback_disk_mib) * 1024 * 1024
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !self.origin.is_empty() {
             let name = self
@@ -128,6 +152,14 @@ impl Settings {
             "FPS must be between 0.5 and 15"
         );
         ensure!(
+            (320..=4096).contains(&self.max_edge),
+            "longest edge must be between 320 and 4096 pixels"
+        );
+        ensure!(
+            (1..=100).contains(&self.jpeg_quality),
+            "JPEG quality must be between 1 and 100"
+        );
+        ensure!(
             self.outputs.len() <= MAX_OUTPUTS,
             "choose up to {MAX_OUTPUTS} screens"
         );
@@ -155,6 +187,15 @@ impl Settings {
         }
         if let Some(fps) = update.fps {
             next.fps = fps;
+        }
+        if let Some(edge) = update.max_edge {
+            next.max_edge = edge;
+        }
+        if let Some(quality) = update.jpeg_quality {
+            next.jpeg_quality = quality;
+        }
+        if let Some(mib) = update.playback_disk_mib {
+            next.playback_disk_mib = mib;
         }
         if let Some(network) = update.auto_approve {
             next.auto_approve = match network.trim() {
@@ -411,6 +452,59 @@ mod tests {
             .unwrap();
         assert!(reset.outputs.is_empty() && reset.auto_approve.is_none());
         assert!(reset.check_outputs(&names).is_err());
+    }
+
+    #[test]
+    fn old_settings_keep_ram_only_and_disk_budget_is_explicit() {
+        let old: Settings =
+            toml::from_str("origin = 'https://desk.example'\noutputs = []\nfps = 1.0").unwrap();
+        assert_eq!(
+            (old.disk_limit(), old.max_edge, old.jpeg_quality),
+            (0, 2560, 85)
+        );
+        let saved = old
+            .updated(
+                Update {
+                    playback_disk_mib: Some(2048),
+                    jpeg_quality: Some(96),
+                    max_edge: Some(3840),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let saved: Settings = toml::from_str(&toml::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(saved.disk_limit(), 2_147_483_648);
+        let off = saved
+            .updated(
+                Update {
+                    playback_disk_mib: Some(0),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            (off.disk_limit(), off.max_edge, off.jpeg_quality),
+            (0, 3840, 96)
+        );
+        for (quality, edge) in [(0, 2560), (101, 2560), (85, 319), (85, 4097)] {
+            assert!(
+                off.updated(
+                    Update {
+                        jpeg_quality: Some(quality),
+                        max_edge: Some(edge),
+                        ..Default::default()
+                    },
+                    None
+                )
+                .is_err()
+            );
+        }
+        for bad in ["-1", "1.2", "4294967296", "1e5", r#"0,"extra":true"#] {
+            let json = format!(r#"{{"command":"set","playback_disk_mib":{bad}}}"#);
+            assert!(serde_json::from_str::<Action>(&json).is_err(), "{json}");
+        }
     }
 
     #[test]

@@ -19,7 +19,8 @@ use tokio::{sync::watch, time::sleep};
 
 use super::{
     access::{Admission, matches_secret, private_peer},
-    history::{Playhead, Seek, View},
+    archive::SharedArchive,
+    history::{Picture, Playhead, Seek, View},
     secret,
     service::{Service, bearer, single},
 };
@@ -43,14 +44,16 @@ fn peer(headers: &HeaderMap, origin: &str) -> Option<IpAddr> {
     private_peer(ip).then_some(ip)
 }
 
-pub(super) async fn picture(
-    State(service): State<Arc<Service>>,
-    Path((index, revision)): Path<(usize, u64)>,
-    headers: HeaderMap,
-) -> Result<Response, StatusCode> {
+/// Keep disk access outside both the admission and the history lock.
+fn lookup(
+    service: &Service,
+    headers: &HeaderMap,
+    index: usize,
+    revision: u64,
+) -> Result<(Picture, Option<SharedArchive>), StatusCode> {
     let desk = service.desk.lock().expect("desktop lock");
-    let ip = peer(&headers, &desk.settings.origin).ok_or(StatusCode::FORBIDDEN)?;
-    let key = bearer(&headers).ok_or(StatusCode::FORBIDDEN)?;
+    let ip = peer(headers, &desk.settings.origin).ok_or(StatusCode::FORBIDDEN)?;
+    let key = bearer(headers).ok_or(StatusCode::FORBIDDEN)?;
     let share = desk
         .share
         .as_ref()
@@ -63,6 +66,37 @@ pub(super) async fn picture(
         .expect("history lock")
         .picture(index, revision)
         .ok_or(StatusCode::GONE)?;
+    Ok((picture, feed.archive.clone()))
+}
+
+pub(super) async fn picture(
+    State(service): State<Arc<Service>>,
+    Path((index, revision)): Path<(usize, u64)>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let (source, archive) = lookup(&service, &headers, index, revision)?;
+    let picture = match source {
+        Picture::Memory(bytes) => bytes,
+        Picture::Disk(extent) => {
+            let archive = archive.ok_or(StatusCode::GONE)?;
+            let reader = archive.clone().lock_owned().await;
+            let bytes = tokio::task::spawn_blocking(move || reader.read(extent))
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .ok_or(StatusCode::GONE)?;
+
+            // During I/O the image can expire, the viewer can be revoked,
+            // or a new share can reuse the same monitor and revision numbers.
+            let (current, active) = lookup(&service, &headers, index, revision)?;
+            if !active.is_some_and(|a| Arc::ptr_eq(&a, &archive))
+                || !matches!(current, Picture::Disk(saved) if saved == extent)
+            {
+                return Err(StatusCode::GONE);
+            }
+            bytes
+        }
+    };
     Ok(([(header::CONTENT_TYPE, "image/jpeg")], picture).into_response())
 }
 

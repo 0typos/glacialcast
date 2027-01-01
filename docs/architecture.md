@@ -39,7 +39,8 @@ Cursor metadata is consumed immediately. A loop timer copies the latest
 usable picture even if no new damage arrives, releasing superseded leases
 without copying pixels.
 The first picture is immediate. Subsequent pictures default to 1 fps
-(0.5–15 configurable), fit within 2560 pixels per edge and use JPEG.
+(0.5–15 configurable). The longest edge defaults to 2560 pixels
+(320–4096), without upscaling. JPEG quality defaults to 85 (1–100).
 Identical encoded pictures reuse the last revision. Niri workspace events
 select the active shared connector. A different desktop uses the portal
 and viewers can select screens manually.
@@ -52,13 +53,30 @@ delivery. Each admitted connection has its own bearer grant bound to the
 proxy-reported address. Authorization is rechecked on picture and seek
 requests. Closing the response drops the grant.
 
-The current share owns one monotonic timeline. Unchanged screens, JPEGs
-and cursor bitmaps are shared across snapshots. At an estimated 1 GiB
-history budget, the oldest changes are discarded while the newest state
-remains available. There is no age cutoff or media file. A paused or
-delayed playhead clamps to the retained interval. Requests for evicted
-picture revisions fail. Playback includes recorded focus and cursor changes.
-Each browser's pin remains local.
+The current share owns one monotonic timeline. Each snapshot references
+picture revisions per screen and shares unchanged screen and cursor data.
+Live pictures stay in RAM. By default, earlier pictures also stay there.
+An estimated 1 GiB history budget covers the in-memory pictures, pointer
+data and index in either mode. The publisher evicts the oldest snapshots
+first and always keeps the latest state. There is no age cutoff.
+
+A positive `playback_disk_mib` puts superseded JPEGs in one circular file
+across all outputs. Linux opens it with `O_TMPFILE | O_EXCL` in the state
+directory. It grows on demand to the selected byte limit. Absolute offsets
+identify extents even after wraparound. The file writer commits revision
+changes in append order. On wrap the timeline drops every snapshot that
+needs an overwritten picture. A JPEG larger than the entire budget cuts
+history at the next picture. A write failure ends the share.
+
+Disk I/O runs on the blocking pool without holding the timeline or desktop
+lock. Reads check the extent before I/O, then recheck the grant, archive
+and revision before returning bytes. A stopped share becomes inaccessible
+immediately. The kernel releases its file after the last operation closes it.
+
+Each browser can follow recorded focus or pin a screen, pan and zoom
+independently. The pointer and picture share a coordinate system. A paused
+or delayed playhead clamps to the retained interval. Requests for evicted
+revisions fail. New viewers can rewind to the same point as earlier ones.
 
 ## Native trust model
 

@@ -11,6 +11,15 @@ outputs = ["DP-1", "DP-3"]
 # Changed pictures per second per screen, 0.5 through 15.
 fps = 1.0
 
+# --max-edge in pixels (320–4096, no upscaling) and --jpeg-quality (1–100).
+max_edge = 2560
+jpeg_quality = 85
+
+# --playback-disk-mib 0 keeps all playback in memory, the default.
+# A positive integer sets one limit across all screens for the current
+# share. For example, 2048 allows up to 2 GiB of temporary JPEG data.
+playback_disk_mib = 0
+
 # Optional. Omit for manual approval or pass --auto-approve off.
 # Only valid invitations from this private IPv4 subnet join automatically.
 # auto_approve = "192.168.1.0/24"

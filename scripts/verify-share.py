@@ -362,12 +362,48 @@ def run_gate(home, stack):
         args=["--disable-background-networking", "--disable-sync", "--no-first-run"],
     )
     stack.callback(browser.close)
-    desktop = browser.new_page()
-    desktop.set_default_timeout(6000)
+    errors = []
+
+    def new_page(**options):
+        page = browser.new_page(**options)
+        page.set_default_timeout(6000)
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        return page
+
+    desktop = new_page()
     desktop.goto(f"http://127.0.0.1:{admin['port']}/#{admin['secret']}")
     desktop.locator("#origin").fill(origin)
+    assert desktop.locator("#ram").is_checked()
+    assert desktop.locator("#diskSize").is_disabled()
+    desktop.locator("#disk").check()
+    desktop.locator("#diskSize").fill("0.5")
+    desktop.locator("#diskUnit").select_option("1")
+    assert desktop.locator("#diskSize").input_value() == "512"
+    desktop.locator("#diskSize").fill("0")
+    assert not desktop.locator("#settings").evaluate("form => form.checkValidity()")
+    desktop.locator("#diskSize").fill("16")
+    desktop.locator("#edge").fill("1920")
+    desktop.locator("#quality").fill("90")
+    desktop.locator("#save").click()
+    desktop.get_by_text("Settings saved.").wait_for()
+    saved = cli("status")
+    assert "Temporary disk  |  16 MiB max" in saved
+    assert "1920 px max edge  |  JPEG quality 90" in saved
+
+    # A second controller starting the saved share must replace a stale draft.
+    other = new_page()
+    other.goto(f"http://127.0.0.1:{admin['port']}/#{admin['secret']}")
+    other.locator("#diskOptions").wait_for()
+    other.locator("#ram").check()
     desktop.locator("#toggle").click()
     desktop.locator("#copy").wait_for()
+    other.locator("#copy").wait_for()
+    assert other.locator("#disk").is_checked()
+    assert other.locator("#diskSize").input_value() == "16"
+    other.close()
+    assert desktop.locator("#diskSize").is_disabled()
+    assert desktop.locator("#disk").evaluate("r => getComputedStyle(r).opacity === '0'")
+    assert desktop.locator("#medium").inner_text() == "Disk"
     link = cli("status").splitlines()
     link = next(line for line in link if line.startswith(origin + "/#"))
     ipc = stack.enter_context(focus.accept()[0])
@@ -379,10 +415,16 @@ def run_gate(home, stack):
     ipc.sendall(
         json.dumps({"WorkspacesChanged": {"workspaces": workspaces}}).encode() + b"\n"
     )
-    phone = browser.new_page(
+    phone = new_page(
         viewport={"width": 393, "height": 852}, is_mobile=True, has_touch=True
     )
-    phone.set_default_timeout(6000)
+    frames = []
+
+    def count_frames(request):
+        if request.url.startswith(origin + "/frame/"):
+            frames.append(request.url)
+
+    phone.on("request", count_frames)
     phone.goto(link)
     phone.locator("#code").wait_for()
     code = phone.locator("#code").inner_text()
@@ -405,16 +447,80 @@ def run_gate(home, stack):
     ipc.sendall(b'{"WorkspaceActivated":{"id":2,"focused":true}}\n')
     expect("picture.height===1280")
     patch(51)
+    phone.locator("#zoomIn").tap()
+    expect("screenBox.clientHeight > stage.clientHeight")
+    phone.locator("#fit").tap()
+    expect("screenBox.clientHeight <= stage.clientHeight")
+
+    # Exercise native multi-touch and one-finger pan in this isolated browser.
+    touch = phone.context.new_cdp_session(phone)
+
+    def fingers(action, *coordinates):
+        touch.send(
+            "Input.dispatchTouchEvent",
+            {
+                "type": "touch" + action,
+                "touchPoints": [
+                    {"id": i, "x": x, "y": y} for i, (x, y) in enumerate(coordinates)
+                ],
+            },
+        )
+
+    fingers("Start", (145, 400), (245, 400))
+    fingers("Move", (95, 400), (295, 400))
+    fingers("End")
+    expect("screenBox.clientHeight > stage.clientHeight * 1.8")
+    x = phone.locator("#screen").bounding_box()["x"]
+    fingers("Start", (185, 400))
+    fingers("Move", (240, 400))
+    fingers("End")
+    expect(f"screenBox.getBoundingClientRect().x > {x + 40}")
+    phone.locator("#fit").tap()
+    touch.detach()
+    for width, height in [(568, 320), (393, 852)]:
+        phone.set_viewport_size({"width": width, "height": height})
+        expect(
+            "stage.clientHeight < innerHeight && document.body.scrollWidth <= innerWidth"
+        )
+        phone.locator("#viewport").tap()
+        expect("stage.clientHeight === innerHeight")
+        assert phone.locator("header").is_hidden()
+        assert phone.locator("#playback").is_hidden()
+        phone.locator("#viewport").tap()
+        expect("stage.clientHeight < innerHeight")
+        assert phone.locator("header").is_visible()
+        assert phone.locator("#playback").is_visible()
     phone.get_by_role("button", name="Meta-0").click()
     ipc.sendall(b'{"WorkspaceActivated":{"id":1,"focused":true}}\n')
     expect("document.querySelector('nav .active')?.textContent==='Meta-1'")
     assert phone.evaluate("picture.height===1280")
-    phone.get_by_text("Follow").click()
+    phone.get_by_role("button", name="Follow", exact=True).click()
     expect("picture.width===1280")
+    fetched = len(frames)
     phone.locator("#pause").click()
     phone.get_by_role("button", name="Play", exact=True).wait_for()
     (home / "change").touch()
-    phone.wait_for_timeout(1500)
+    wait(
+        lambda: desktop.locator("#usage").evaluate(
+            "m => m.max === 16777216 && m.value > 0"
+        ),
+        "changed pictures reached the bounded playback file",
+    )
+
+    def playback_files():
+        files = []
+        directory = home / "state/glacialcast-share"
+        for fd in Path(f"/proc/{service.pid}/fd").iterdir():
+            with contextlib.suppress(FileNotFoundError):
+                if Path(os.readlink(fd)).parent == directory:
+                    info = fd.stat()
+                    if info.st_nlink == 0:
+                        files.append(info.st_size)
+        return files
+
+    assert fetched > 0 and len(frames) == fetched, "pausing reloaded the same picture"
+    sizes = playback_files()
+    assert len(sizes) == 1 and 0 < sizes[0] <= 16 * 1024**2, sizes
     patch(51)
     phone.locator("#live").click()
     patch(230)
@@ -425,13 +531,16 @@ def run_gate(home, stack):
 
     # A newly admitted viewer can rewind before joining without moving the
     # first viewer's playhead.
-    late = browser.new_page()
-    late.set_default_timeout(6000)
+    late = new_page()
     late.goto(link)
     late.locator("#code").wait_for()
     cli("approve", late.locator("#code").inner_text())
     late.locator("#screen").wait_for()
-    late.locator("#pause").click()
+    late.keyboard.press("1")
+    wait(lambda: late.evaluate("pin===0 && picture.height===1280"), "keyboard pin")
+    late.keyboard.press("0")
+    wait(lambda: late.evaluate("pin===null && picture.width===1280"), "keyboard follow")
+    late.keyboard.press("Space")
     late.get_by_role("button", name="Play", exact=True).wait_for()
     late.locator("#seek").press("Home")
     wait(
@@ -442,6 +551,8 @@ def run_gate(home, stack):
     )
     assert phone.evaluate("state.live")
     patch(230)
+    late.keyboard.press("l")
+    wait(lambda: late.evaluate("state.live && picture.width===1280"), "keyboard live")
     late.close()
     spawn(*fixture_cmd, "motion")
     expect("state.screens.some(s=>s.pointer)")
@@ -459,10 +570,21 @@ def run_gate(home, stack):
         requestAnimationFrame(frame);
     })""")
     assert measured > 39, measured
+    phone.locator("#pause").tap()
+    expect("state.paused && !cursor.hidden")
+    phone.locator("#zoomIn").tap()
+    expect("""(() => {
+        const [x,y,w,h] = state.screens[selected].pointer, shape = shapes[selected];
+        const p = cursor.getBoundingClientRect(), s = picture.getBoundingClientRect();
+        return Math.abs(p.x + (shape?.x ?? 2)*p.width/cursor.width - (s.x + x*s.width/w)) < 1 &&
+               Math.abs(p.y + (shape?.y ?? 2)*p.height/cursor.height - (s.y + y*s.height/h)) < 1;
+    })()""")
     cli("revoke", code)
     phone.get_by_text("Viewing ended").wait_for()
     assert phone.evaluate("picture.width===0")
     assert cli("stop").startswith("Idle")
+    desktop.locator("#stats").wait_for(state="hidden")
+    wait(lambda: not playback_files(), "stopping closed the temporary playback file")
     print(
         f"PASS: approval, focus, pin, rewind, revoke, {measured:.1f} cursor changes/s at 1 picture/s"
     )
@@ -491,8 +613,12 @@ def run_gate(home, stack):
     wait(lambda: "org.freedesktop.portal.Desktop" in names(), "desktop portal")
     spawn(BINARY, "share", "serve", "--port", backend.split(":")[1])
     wait(control.exists, "restarted service")
-    assert cli("status").startswith("Idle")
-    cli("set", "--portal")
+    restarted = cli("status")
+    assert restarted.startswith("Idle") and "Temporary disk  |  16 MiB max" in restarted
+    assert "Memory only" in cli(
+        "set", "--portal", "--playback-disk-mib", "0", "--max-edge", "960"
+    )
+
     # The new invitation changes only the fragment of the current tab.
     phone.goto(
         next(s for s in cli("start").splitlines() if s.startswith(origin + "/#"))
@@ -500,10 +626,10 @@ def run_gate(home, stack):
     phone.locator("#code").wait_for()
     assert phone.url == origin + "/"
     cli("approve", phone.locator("#code").inner_text())
-    expect("picture.height===1280")
+    expect("picture.height===960 && picture.width===540")
     patch(230)
     phone.get_by_role("button", name="Screen 2").click()
-    expect("picture.width===1280")
+    expect("picture.width===960 && picture.height===540")
     patch(230)
     (home / "end-source").touch()
     phone.get_by_text("Viewing ended").wait_for()
@@ -511,6 +637,7 @@ def run_gate(home, stack):
     assert cli("status").startswith("Idle")
     phone.get_by_role("button", name="Reconnect").click()
     phone.get_by_text("Unable to join").wait_for()
+    assert not errors, errors
     print("PASS: idle restart, two portal screens, source removal ends access")
 
 

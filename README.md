@@ -18,10 +18,14 @@ The service starts idle at login. Enter the HTTPS address, select your
 screens and choose **Start sharing**. Copy the link. Match the browser's
 code before approving it, or set a trusted LAN subnet for automatic approval.
 Every admitted browser can rewind through the retained part of this share,
-including time before it joined. History has no time limit. The publisher
-keeps changes in memory and drops the oldest as it reaches a 1 GiB budget.
-It writes no recording files. **Stop sharing** clears the link, grants and
-history. Settings survive restarts.
+including time before it joined. **Stop sharing** clears the link, grants
+and history. Settings survive restarts.
+
+Under **Playback**, keep the default **Memory only** (about 1 GiB) or
+choose **Temporary disk** and set **Maximum disk space** in MiB or GiB.
+Older pictures use one private, unencrypted temporary file. The oldest
+changes drop off as space runs out, with no fixed time limit. During the
+share, the desktop page shows space used and how much time you can rewind.
 
 The same controls work over SSH as the desktop user. On Niri, save
 specific connectors with repeated `--monitor-name DP-3` arguments, or
@@ -43,10 +47,16 @@ and `set --auto-approve off` to require approval for everyone. A link is
 always required. Change settings while idle. The [settings example](packaging/share.toml.example)
 lists the defaults and storage path.
 
+For example, `gcpub share set --playback-disk-mib 2048` allows up to 2 GiB
+on disk. Set it to `0` for memory only. Adjust the picture size and detail
+with `gcpub share set --max-edge 1920 --jpeg-quality 85`.
+
 **Follow** tracks Niri keyboard focus. Choose any screen to pin it for
 your browser and choose **Follow** to rejoin. The dot marks the focused
-screen. Pause, drag the timeline or jump back ten seconds. **Live** catches
-up. Pinning and playback are independent per browser.
+screen. Pause, drag the timeline or skip ten seconds. **Go live** catches
+up. Tap the picture to hide or show the controls, pinch or scroll to zoom,
+and drag to pan. **Fit** resets the view. Press `?` for keyboard shortcuts.
+Pinning, zoom and playback are independent per browser.
 
 ## Native encrypted streaming
 

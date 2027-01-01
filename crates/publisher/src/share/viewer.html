@@ -3,43 +3,88 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0b1117">
+  <meta name="theme-color" content="#0c141d">
   <title>GlacialCast · Watch</title>
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
 </head>
 <body class="viewer">
   <header class="bar">
-    <div class="brand"><svg viewBox="0 0 32 28" aria-hidden="true"><path fill="currentColor" d="M0 26 14 2l6 10-4 7-3-5-7 12zM11 26l11-18 10 18h-7l-3-6-4 6z"/></svg><span>GlacialCast</span></div>
+    <div class="brand"><svg viewBox="0 0 32 28" aria-hidden="true"><path fill="currentColor" d="M0 26 14 2l6 10-4 7-3-5-7 12zM11 26l11-18 10 18h-7l-3-6-4 6z"/></svg>GlacialCast</div>
     <nav id="screens" aria-label="Screens" hidden>
-      <button id="follow" aria-pressed="true" title="Follow the presenter's keyboard focus">Follow</button>
+      <button id="follow" aria-pressed="true" title="Follow the presenter's keyboard focus (0)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5"/><path d="M12 2v5m0 10v5M2 12h5m10 0h5"/><circle cx="12" cy="12" r="1"/></svg>Follow
+      </button>
     </nav>
-    <button id="expand" class="icon" aria-label="Full screen" title="Full screen" hidden>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></svg>
-    </button>
+    <div id="tools" hidden>
+      <button id="zoomOut" class="icon" aria-label="Zoom out" title="Zoom out (−)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg>
+      </button>
+      <button id="fit" aria-label="Fit to screen" title="Fit to screen (R)">Fit</button>
+      <button id="zoomIn" class="icon" aria-label="Zoom in" title="Zoom in (+)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
+      </button>
+      <button id="expand" class="icon" aria-label="Full screen" title="Full screen (F)" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path id="corners" d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/></svg>
+      </button>
+    </div>
   </header>
   <main id="stage">
-    <section id="waiting" aria-live="polite">
+    <section id="waiting" role="status" aria-live="polite">
+      <div class="signal" aria-hidden="true"><i></i><i></i><i></i></div>
       <h1 id="message">Connecting…</h1>
-      <strong id="code"></strong>
       <p id="hint"></p>
+      <strong id="code" hidden></strong>
       <button id="retry" class="primary" hidden>Reconnect</button>
     </section>
-    <div id="screen" hidden>
-      <canvas id="picture" aria-label="Shared screen"></canvas>
-      <canvas id="pointer" aria-hidden="true" hidden></canvas>
+    <div id="viewport" role="button" tabindex="0" aria-label="Hide player controls" hidden>
+      <div id="screen" hidden>
+        <canvas id="picture" aria-label="Shared screen"></canvas>
+        <canvas id="pointer" aria-hidden="true" hidden></canvas>
+      </div>
     </div>
+    <div id="feedback" role="status" hidden></div>
   </main>
   <footer id="playback" class="bar" hidden>
-    <button id="pause" class="icon" aria-label="Pause" title="Pause">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path id="playIcon" d="M8 5v14M16 5v14"/></svg>
-    </button>
-    <button id="back" class="icon" aria-label="Back 10 seconds" title="Back 10 seconds">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9a9 9 0 1 1 0 7M4 3v6h6"/><text x="6" y="16">10</text></svg>
-    </button>
-    <output id="time" for="seek">0:00</output>
-    <input type="range" id="seek" min="0" max="1" value="1" step="1" aria-label="Playback position">
-    <button id="live" title="Return to live" aria-pressed="true">Live</button>
+    <div id="timeline">
+      <input type="range" id="seek" min="0" max="1" value="1" step="1" aria-label="Playback position">
+      <span id="preview" hidden></span>
+    </div>
+    <div class="transport">
+      <button id="pause" class="icon" aria-label="Pause" title="Pause (Space)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path id="playIcon" fill="currentColor" stroke="none" d="M6 4h4v16H6zm8 0h4v16h-4z"/></svg>
+      </button>
+      <button id="back" class="icon" aria-label="Back 10 seconds" title="Back 10 seconds (←)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 8A9 9 0 1 1 3 15M3.5 3v5h5"/><text x="6.4" y="16">10</text></svg>
+      </button>
+      <button id="forward" class="icon" aria-label="Forward 10 seconds" title="Forward 10 seconds (→)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 8A9 9 0 1 0 21 15m-.5-12v5h-5"/><text x="6.4" y="16">10</text></svg>
+      </button>
+      <div class="clock"><span id="time">0:00</span><span class="separator">/</span><span id="total">0:00</span></div>
+      <span id="behind" hidden></span>
+      <button id="help" class="icon" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="1.5" y="5" width="21" height="14" rx="3"/><path d="M5.5 9h.1m4.2 0h.1m4.2 0h.1m4.2 0h.1m-13 3h.1m4.2 0h.1m4.2 0h.1m4.2 0h.1M8 15.5h8"/></svg>
+      </button>
+      <button id="live" title="Return to live (L)" aria-pressed="true">Live</button>
+    </div>
   </footer>
+  <dialog id="shortcuts" aria-labelledby="shortcutTitle">
+    <form method="dialog" class="row">
+      <h2 id="shortcutTitle">Keyboard shortcuts</h2>
+      <button class="icon" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+    </form>
+    <dl>
+      <div><dt>Play or pause</dt><dd>Space</dd></div>
+      <div><dt>Skip 10 seconds</dt><dd>← &nbsp; →</dd></div>
+      <div><dt>Return to live</dt><dd>L</dd></div>
+      <div><dt>Pin a screen</dt><dd>1 – 8</dd></div>
+      <div><dt>Follow focus</dt><dd>0</dd></div>
+      <div><dt>Zoom in or out</dt><dd>+ &nbsp; −</dd></div>
+      <div><dt>Fit to screen</dt><dd>R</dd></div>
+      <div><dt>Full screen</dt><dd>F</dd></div>
+      <div><dt>Show or hide controls</dt><dd>H</dd></div>
+    </dl>
+    <p class="muted">Pinch or scroll to zoom. Drag to pan. Tap the picture to toggle controls.</p>
+  </dialog>
 </body>
 </html>

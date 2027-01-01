@@ -2,7 +2,8 @@
 
 use std::{
     env,
-    path::Path,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -15,7 +16,7 @@ use serde::Deserialize;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
-    sync::watch,
+    sync::{Mutex as AsyncMutex, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -23,6 +24,7 @@ use zbus::Connection;
 
 use super::{
     access::{MAX_OUTPUTS, Settings},
+    archive::{Archive, SharedArchive},
     history::History,
 };
 use crate::{
@@ -32,7 +34,12 @@ use crate::{
     resolve_screencast_backend,
 };
 
-const EDGE: u32 = 2560;
+/// The encoding settings are fixed until the next share.
+#[derive(Clone, Copy)]
+struct Encoding {
+    edge: u32,
+    quality: u8,
+}
 
 /// None means the desktop portal owns screen selection for this session.
 pub(super) async fn available() -> Result<Option<Vec<String>>> {
@@ -48,7 +55,6 @@ pub(super) async fn available() -> Result<Option<Vec<String>>> {
 pub(super) struct Screen {
     pub name: String,
     pub revision: u64,
-    pub picture: Bytes,
     pub pointer: Option<PipewireCursorSample>,
 }
 
@@ -64,14 +70,53 @@ pub(super) struct Scene {
 pub(super) struct Feed {
     pub history: Arc<Mutex<History>>,
     pub updates: watch::Sender<()>,
+    pub archive: Option<SharedArchive>,
 }
 
 impl Feed {
-    pub fn new(scene: Scene) -> Self {
+    pub fn new(images: Vec<(String, Bytes)>, archive: Option<Archive>) -> Self {
+        let limit = archive.as_ref().map_or(0, Archive::limit);
         Self {
-            history: Arc::new(Mutex::new(History::new(Instant::now(), scene))),
+            history: Arc::new(Mutex::new(History::new(Instant::now(), images, limit))),
             updates: watch::Sender::new(()),
+            archive: archive.map(|a| Arc::new(AsyncMutex::new(a))),
         }
+    }
+
+    /// Each monitor has one producer. Waiting for storage never holds the
+    /// timeline lock or stalls delivery of cursor and keyboard focus changes.
+    pub async fn publish(&self, index: usize, image: Bytes) -> Result<()> {
+        let prior = self
+            .history
+            .lock()
+            .expect("history lock")
+            .live(index)
+            .clone();
+        if prior == image {
+            return Ok(());
+        }
+        if let Some(archive) = &self.archive {
+            let history = self.history.clone();
+            let mut writer = archive.clone().lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let saved = writer
+                    .append(&prior)
+                    .context("writing temporary playback")?;
+                history
+                    .lock()
+                    .expect("history lock")
+                    .replace(Instant::now(), index, image, saved);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        } else {
+            self.history
+                .lock()
+                .expect("history lock")
+                .replace(Instant::now(), index, image, None);
+        }
+        self.updates.send_replace(());
+        Ok(())
     }
 
     fn record(&self, change: impl FnOnce(&mut Scene) -> bool) {
@@ -90,7 +135,17 @@ pub(super) struct Capture {
 impl Capture {
     /// Open only the saved connectors, or use a fresh portal grant. Publish
     /// the invitation only once every selected stream has a real picture.
-    pub async fn open(settings: &Settings) -> Result<Self> {
+    pub async fn open(settings: &Settings, state_dir: PathBuf) -> Result<Self> {
+        let encoding = Encoding {
+            edge: settings.max_edge,
+            quality: settings.jpeg_quality,
+        };
+        let archive = if let Some(limit) = NonZeroU64::new(settings.disk_limit()) {
+            Some(tokio::task::spawn_blocking(move || Archive::open(&state_dir, limit))
+                .await?.context("cannot open temporary playback in the settings directory, choose memory only or a filesystem supporting O_TMPFILE")?)
+        } else {
+            None
+        };
         let mut inputs = Vec::new();
         if let Some(names) = available().await? {
             settings.check_outputs(&names)?;
@@ -128,8 +183,8 @@ impl Capture {
                     fps: settings.fps,
                     cursor_hz: 60,
                     idle_heartbeat: Duration::from_secs(2),
-                    target_width: EDGE,
-                    target_height: EDGE,
+                    target_width: encoding.edge,
+                    target_height: encoding.edge,
                     portal_source: PortalSourceMode::Monitor,
                     screencast_backend: backend,
                     monitor_name: Some(&name),
@@ -147,30 +202,22 @@ impl Capture {
         let screens = timeout(
             Duration::from_secs(15),
             try_join_all(captures.iter_mut().map(|(name, source)| async move {
-                let picture = next_picture(source)
+                let picture = next_picture(source, encoding)
                     .await
                     .with_context(|| format!("reading {name}"))?;
-                Ok::<_, anyhow::Error>(Arc::new(Screen {
-                    name: name.clone(),
-                    revision: 1,
-                    picture,
-                    pointer: None,
-                }))
+                Ok::<_, anyhow::Error>((name.clone(), picture))
             })),
         )
         .await
         .context("timed out waiting for the first screen pictures")??;
-        let tx = Feed::new(Scene {
-            screens,
-            focused: None,
-        });
+        let tx = Feed::new(screens, archive);
         let mut tasks = JoinSet::new();
         if !settings.outputs.is_empty() && env::var_os("NIRI_SOCKET").is_some() {
             tasks.spawn(follow_focus(tx.clone()));
         }
         for (index, (_, source)) in captures.into_iter().enumerate() {
             tasks.spawn(pointers(index, source.cursor_latest.clone(), tx.clone()));
-            tasks.spawn(pictures(index, source, tx.clone()));
+            tasks.spawn(pictures(index, source, tx.clone(), encoding));
         }
         Ok(Self { feed: tx, tasks })
     }
@@ -186,14 +233,18 @@ impl Capture {
     }
 }
 
-fn encode(frame: RawFrame) -> Result<Bytes> {
-    let image = resize_rgb_image_to_fit(raw_frame_to_rgb_image(&frame)?, EDGE, EDGE);
+fn encode(frame: RawFrame, encoding: Encoding) -> Result<Bytes> {
+    let image = resize_rgb_image_to_fit(
+        raw_frame_to_rgb_image(&frame)?,
+        encoding.edge,
+        encoding.edge,
+    );
     let mut data = Vec::new();
-    JpegEncoder::new_with_quality(&mut data, 85).encode_image(&image)?;
+    JpegEncoder::new_with_quality(&mut data, encoding.quality).encode_image(&image)?;
     Ok(Bytes::from(data.into_boxed_slice()))
 }
 
-async fn next_picture(source: &mut NativePipewireCapture) -> Result<Bytes> {
+async fn next_picture(source: &mut NativePipewireCapture, encoding: Encoding) -> Result<Bytes> {
     let NativePipewireFrames::Cpu(frames) = &mut source.latest else {
         bail!("direct sharing requires CPU-readable pictures")
     };
@@ -211,23 +262,20 @@ async fn next_picture(source: &mut NativePipewireCapture) -> Result<Bytes> {
         }
         let frame = frames.borrow_and_update().clone();
         if let Some(frame) = frame {
-            return tokio::task::spawn_blocking(move || encode(frame)).await?;
+            return tokio::task::spawn_blocking(move || encode(frame, encoding)).await?;
         }
     }
 }
 
-async fn pictures(index: usize, mut source: NativePipewireCapture, tx: Feed) -> Result<()> {
+async fn pictures(
+    index: usize,
+    mut source: NativePipewireCapture,
+    tx: Feed,
+    encoding: Encoding,
+) -> Result<()> {
     loop {
-        let picture = next_picture(&mut source).await?;
-        tx.record(|scene| {
-            let output = Arc::make_mut(&mut scene.screens[index]);
-            if output.picture == picture {
-                return false;
-            }
-            output.picture = picture;
-            output.revision += 1;
-            true
-        });
+        tx.publish(index, next_picture(&mut source, encoding).await?)
+            .await?;
     }
 }
 

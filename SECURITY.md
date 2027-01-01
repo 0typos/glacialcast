@@ -41,8 +41,13 @@ for the presenter. The browser receives a separate grant only on admission.
 Disconnecting it closes access and requires approval for subsequent requests
 from that address for the rest of this share. To invalidate the link
 everywhere, stop sharing. No action can retract pixels already delivered.
-The service retains history in process memory, subject to the host's swap
-and memory policies. A screen lock can hide current pixels while older
+
+Memory-only playback is subject to the host's swap and memory policies.
+Opting into temporary disk playback stores earlier JPEGs in plaintext in
+an unnamed, mode 0600 file on the publisher's state filesystem. The kernel
+reclaims the file when its last descriptor closes, including on process
+exit. This does not guarantee secure erasure. Use memory only if that
+storage is unsuitable. A screen lock can hide current pixels while older
 pictures remain available. Use Stop to end access before leaving the desktop.
 
 ## Native security boundary
