@@ -247,15 +247,13 @@ pub(super) async fn run_native_client(
     write_publisher(&mut socket, &PublisherMessage::Descriptor(descriptor)).await?;
 
     let first = capture
-        .capture_frame(args.max_frame_width, args.max_frame_height)
-        .await?
-        .frame;
+        .capture_rgb(args.max_frame_width, args.max_frame_height)
+        .await?;
     let width = first.width();
     let height = first.height();
     let group_frames = ((args.fps * 4.0).round() as u64).clamp(1, u64::from(u16::MAX)) as u16;
     let encoder = EncoderActor::spawn(EncoderConfig {
         mode: args.encoder,
-        vaapi_device: args.vaapi_device.clone(),
         openh264_library: args.openh264_library.clone(),
         width,
         height,
@@ -348,7 +346,7 @@ pub(super) async fn run_native_client(
             Some(frame) => frame,
             None => {
                 tokio::select! {
-                    frame = capture.capture_frame(args.max_frame_width, args.max_frame_height) => frame?.frame,
+                    frame = capture.capture_rgb(args.max_frame_width, args.max_frame_height) => frame?,
                     changed = shutdown.changed() => {
                         let _ = changed;
                         return Ok(());

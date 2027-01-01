@@ -295,10 +295,13 @@ availability.
 
 ## Runtime dependency boundary
 
-GlacialCast does not require FFmpeg, GStreamer, MediaMTX, or a browser. The
-publisher depends on the Linux portal/PipeWire and an H.264 encoder. The viewer
-depends on egui/winit and a loadable OpenH264 decoder; its optional browser
-gateway instead needs a browser with WebCodecs H.264 decoding. Cryptography uses
+Direct sharing uses PipeWire, JPEG pictures and a separate cursor. A browser
+with canvas and streaming fetch support can view the share. The desktop
+opens its local settings page through the OpenURI portal.
+
+The native publisher loads OpenH264 at runtime. The native `gcview` window
+uses egui/winit and a built-in OpenH264 decoder. Its optional loopback browser
+gateway requires WebCodecs H.264 decoding. Cryptography uses
 maintained implementations of Noise XX, Ed25519, RFC 9180 HPKE, HKDF/SHA-256,
 and an AEAD; GlacialCast defines composition, canonical messages, and domain
 separation but no new primitive.

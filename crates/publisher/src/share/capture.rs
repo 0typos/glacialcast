@@ -28,8 +28,8 @@ use super::{
     history::History,
 };
 use crate::{
-    NativePipewireCapture, NativePipewireCaptureConfig, NativePipewireFrames, PipewireCursorSample,
-    PortalCursorMode, PortalSourceMode, RawFrame, ScreenCastBackend, list_mutter_connectors,
+    NativePipewireCapture, NativePipewireCaptureConfig, PipewireCursorSample, PortalCursorMode,
+    PortalSourceMode, RawFrame, ScreenCastBackend, list_mutter_connectors,
     open_screencast_portal_sources, raw_frame_to_rgb_image, resize_rgb_image_to_fit,
     resolve_screencast_backend,
 };
@@ -190,7 +190,6 @@ impl Capture {
                     monitor_name: Some(&name),
                     portal_cursor: PortalCursorMode::Metadata,
                     require_cursor_metadata: true,
-                    prefer_dmabuf: false,
                     gpu_device: Path::new("/dev/dri/renderD128"),
                 },
                 source,
@@ -245,9 +244,7 @@ fn encode(frame: RawFrame, encoding: Encoding) -> Result<Bytes> {
 }
 
 async fn next_picture(source: &mut NativePipewireCapture, encoding: Encoding) -> Result<Bytes> {
-    let NativePipewireFrames::Cpu(frames) = &mut source.latest else {
-        bail!("direct sharing requires CPU-readable pictures")
-    };
+    let frames = &mut source.latest;
     loop {
         if frames.changed().await.is_err() {
             let failure = source

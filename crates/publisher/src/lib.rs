@@ -25,7 +25,7 @@ use glacialcast_protocol::{
     now_ms, parse_human_bytes,
     private_state::{PrivateLockMode, lock_private},
 };
-use image::{ImageBuffer, Rgb, imageops::FilterType};
+use image::{ImageBuffer, Rgb, RgbImage, imageops::FilterType};
 use pipewire as pw;
 use pw::{properties::properties, spa};
 use serde::Deserialize;
@@ -33,7 +33,7 @@ use std::os::fd::BorrowedFd;
 use std::{
     cell::RefCell,
     io::{IsTerminal, Read, Write},
-    os::fd::{FromRawFd, OwnedFd, RawFd},
+    os::fd::{OwnedFd, RawFd},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::PathBuf,
     ptr,
@@ -58,10 +58,7 @@ mod native_publish;
 mod share;
 
 use egl_readback::{DmaBufPlane, EglReadback, ReadbackLayout};
-use encoder::{
-    DmaBufInputFrame, EncoderInputFrame, EncoderMode, FrameRelease, H264Encoder,
-    should_capture_dmabuf,
-};
+use encoder::{EncoderMode, H264Encoder};
 
 const PORTAL_SOURCE_MONITOR: u32 = 1;
 const PORTAL_SOURCE_WINDOW: u32 = 2;
@@ -192,8 +189,10 @@ struct Args {
     cursor_hz: u64,
     #[arg(long, default_value_t = 2_500_000)]
     video_bitrate: u32,
+    /// Native publishing uses OpenH264. Explicit VA-API encoding is unavailable.
     #[arg(long, value_enum, default_value_t = EncoderMode::Auto)]
     encoder: EncoderMode,
+    /// DRM render node used for GPU readback of Wayland buffers.
     #[arg(long, default_value = "/dev/dri/renderD128")]
     vaapi_device: PathBuf,
     #[arg(long)]
@@ -825,13 +824,7 @@ fn sanitize_source_label(connector: &str) -> String {
     }
 }
 
-/// Runs the H.264 encoder on a thread of its own.
-///
-/// The VA-API encoder holds thread-affine handles and is deliberately not
-/// `Send`, so it cannot simply be moved onto a blocking pool. Owning it on a
-/// dedicated thread and talking to it over channels keeps every millisecond of
-/// encoding off the runtime thread, which is what lets the cursor task be
-/// scheduled while a frame is encoded.
+/// Runs OpenH264 on its own thread so encoding cannot block the async runtime.
 struct EncoderActor {
     requests: std::sync::mpsc::Sender<EncodeRequest>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -839,34 +832,22 @@ struct EncoderActor {
 
 /// One frame to encode, with the channel its result comes back on.
 struct EncodeRequest {
-    frame: EncoderInputFrame,
+    frame: RgbImage,
     segment_start: bool,
     reply: tokio::sync::oneshot::Sender<Result<encoder::EncodedH264Frame>>,
 }
 
 impl EncoderActor {
-    /// Starts the encoder on its own thread.
-    ///
-    /// Construction happens on that thread too, because the encoder is not
-    /// `Send` and so cannot be built here and moved across.
+    /// Report initialization errors before accepting the first frame.
     fn spawn(config: EncoderConfig) -> Result<Self> {
         let (requests, rx) = std::sync::mpsc::channel::<EncodeRequest>();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<&'static str>>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let thread = std::thread::Builder::new()
             .name("glacialcast-encode".to_string())
             .spawn(move || {
-                let mut encoder = match H264Encoder::new(
-                    config.mode,
-                    &config.vaapi_device,
-                    config.openh264_library.as_deref(),
-                    config.width,
-                    config.height,
-                    config.fps,
-                    config.bitrate,
-                    config.segment_frames,
-                ) {
+                let mut encoder = match H264Encoder::new(&config) {
                     Ok(encoder) => {
-                        let _ = ready_tx.send(Ok(encoder.backend_name()));
+                        let _ = ready_tx.send(Ok(()));
                         encoder
                     }
                     Err(err) => {
@@ -890,10 +871,10 @@ impl EncoderActor {
                 }
             })
             .context("spawning encoder thread")?;
-        let backend_name = ready_rx
+        ready_rx
             .recv()
             .context("encoder thread stopped before reporting readiness")??;
-        info!(backend = backend_name, "H.264 encoder ready");
+        info!(backend = "openh264", "H.264 encoder ready");
         Ok(Self {
             requests,
             thread: Some(thread),
@@ -903,7 +884,7 @@ impl EncoderActor {
     /// Encodes one frame, awaiting the dedicated thread rather than blocking.
     async fn encode(
         &self,
-        frame: EncoderInputFrame,
+        frame: RgbImage,
         segment_start: bool,
     ) -> Result<encoder::EncodedH264Frame> {
         let (reply, response) = tokio::sync::oneshot::channel();
@@ -922,8 +903,7 @@ impl EncoderActor {
 
 impl Drop for EncoderActor {
     fn drop(&mut self) {
-        // Closing the request channel ends the loop; join so the encoder is
-        // fully torn down before the capture it borrows from goes away.
+        // Close the request channel before joining the worker.
         let (dead, _) = std::sync::mpsc::channel();
         let _ = std::mem::replace(&mut self.requests, dead);
         if let Some(thread) = self.thread.take() {
@@ -935,7 +915,6 @@ impl Drop for EncoderActor {
 /// Everything the encoder thread needs to build its encoder.
 struct EncoderConfig {
     mode: EncoderMode,
-    vaapi_device: PathBuf,
     openh264_library: Option<PathBuf>,
     width: u32,
     height: u32,
@@ -1065,8 +1044,6 @@ fn is_fatal_publisher_error(err: &anyhow::Error) -> bool {
             || message.contains("error alloc buffers: Invalid argument")
             || message.contains("OpenH264")
             || message.contains("openh264")
-            || message.contains("VA-API H.264")
-            || message.contains("required VA-API")
             || message.contains("encoder dimensions changed")
             || message.contains("requires non-zero, even dimensions")
             || message.contains("requested portal cursor mode Metadata is not available")
@@ -1279,16 +1256,7 @@ trait Capture: Send {
         max_width: u32,
         max_height: u32,
     ) -> Result<ImageBuffer<Rgb<u8>, Vec<u8>>>;
-    async fn capture_frame(&mut self, max_width: u32, max_height: u32) -> Result<CapturedFrame> {
-        Ok(CapturedFrame {
-            frame: EncoderInputFrame::Rgb(self.capture_rgb(max_width, max_height).await?),
-        })
-    }
     async fn cursor(&mut self, seq: u64) -> Result<Option<CursorMessage>>;
-}
-
-struct CapturedFrame {
-    frame: EncoderInputFrame,
 }
 
 struct TestPatternCapture {
@@ -1336,13 +1304,6 @@ impl Capture for TestPatternCapture {
             max_width,
             max_height,
         ))
-    }
-
-    async fn capture_frame(&mut self, max_width: u32, max_height: u32) -> Result<CapturedFrame> {
-        let image = resize_rgb_image_to_fit(self.next_rgb(), max_width, max_height);
-        Ok(CapturedFrame {
-            frame: EncoderInputFrame::Rgb(image),
-        })
     }
 
     async fn cursor(&mut self, seq: u64) -> Result<Option<CursorMessage>> {
@@ -1411,7 +1372,6 @@ struct WaylandPipewireCapture {
     monitor_name: Option<String>,
     portal_cursor: PortalCursorMode,
     require_cursor_metadata: bool,
-    prefer_dmabuf: bool,
     gpu_device: PathBuf,
     inner: Option<NativePipewireCapture>,
 }
@@ -1430,8 +1390,6 @@ impl WaylandPipewireCapture {
             require_cursor_metadata: args.require_cursor_metadata,
             target_width: args.max_frame_width,
             target_height: args.max_frame_height,
-            prefer_dmabuf: args.capture == CaptureMode::Wayland
-                && should_capture_dmabuf(args.encoder, &args.vaapi_device),
             gpu_device: args.vaapi_device.clone(),
             inner: None,
         }
@@ -1455,7 +1413,6 @@ impl WaylandPipewireCapture {
                         monitor_name: self.monitor_name.as_deref(),
                         portal_cursor: self.portal_cursor,
                         require_cursor_metadata: self.require_cursor_metadata,
-                        prefer_dmabuf: self.prefer_dmabuf,
                         gpu_device: &self.gpu_device,
                     },
                     self.opened.take(),
@@ -1488,17 +1445,6 @@ impl Capture for WaylandPipewireCapture {
         }
     }
 
-    async fn capture_frame(&mut self, max_width: u32, max_height: u32) -> Result<CapturedFrame> {
-        let capture = self.ensure_started().await?;
-        match capture.next_encoded_frame(max_width, max_height).await {
-            Ok(frame) => Ok(frame),
-            Err(err) => {
-                self.inner = None;
-                Err(err)
-            }
-        }
-    }
-
     async fn cursor(&mut self, _seq: u64) -> Result<Option<CursorMessage>> {
         Ok(self
             .ensure_started()
@@ -1510,7 +1456,7 @@ impl Capture for WaylandPipewireCapture {
 
 struct NativePipewireCapture {
     source: CaptureSource,
-    latest: NativePipewireFrames,
+    latest: watch::Receiver<Option<RawFrame>>,
     cursor_latest: watch::Receiver<Option<PipewireCursorSample>>,
     pipewire_error: Arc<Mutex<Option<String>>>,
     last_encoded_serial: u64,
@@ -1518,11 +1464,6 @@ struct NativePipewireCapture {
     last_cursor_serial: u64,
     _screencast_session: ScreenCastSession,
     _pipewire_thread: PipewireThreadStop,
-}
-
-enum NativePipewireFrames {
-    Cpu(watch::Receiver<Option<RawFrame>>),
-    DmaBuf(watch::Receiver<Option<PipewireVideoFrame>>),
 }
 
 struct NativePipewireCaptureConfig<'a> {
@@ -1539,7 +1480,6 @@ struct NativePipewireCaptureConfig<'a> {
     monitor_name: Option<&'a str>,
     portal_cursor: PortalCursorMode,
     require_cursor_metadata: bool,
-    prefer_dmabuf: bool,
     gpu_device: &'a std::path::Path,
 }
 
@@ -1559,7 +1499,6 @@ impl NativePipewireCapture {
             monitor_name,
             portal_cursor,
             require_cursor_metadata,
-            prefer_dmabuf,
             gpu_device,
         } = config;
         let capture = match opened {
@@ -1591,15 +1530,8 @@ impl NativePipewireCapture {
             pipewire_error: pipewire_error.clone(),
             mainloop_ptr_out: thread_stop.clone(),
         };
-        let (latest, pipewire_thread) = if prefer_dmabuf {
-            let (tx, rx) = watch::channel(None);
-            let thread = start_pipewire_video_thread(thread_config, tx, cursor_tx)?;
-            (NativePipewireFrames::DmaBuf(rx), thread)
-        } else {
-            let (tx, rx) = watch::channel(None);
-            let thread = start_pipewire_thread(thread_config, tx, cursor_tx)?;
-            (NativePipewireFrames::Cpu(rx), thread)
-        };
+        let (tx, latest) = watch::channel(None);
+        let pipewire_thread = start_pipewire_thread(thread_config, tx, cursor_tx)?;
 
         info!(
             node_id = capture.node_id,
@@ -1607,7 +1539,6 @@ impl NativePipewireCapture {
             height = capture.height,
             requested_backend = ?screencast_backend,
             backend = ?capture.backend,
-            dmabuf = prefer_dmabuf,
             "Wayland/PipeWire native capture started"
         );
 
@@ -1663,11 +1594,8 @@ impl NativePipewireCapture {
     }
 
     async fn next_frame(&mut self) -> Result<RawFrame> {
-        let NativePipewireFrames::Cpu(latest) = &mut self.latest else {
-            bail!("CPU image capture was requested from a DMA-BUF PipeWire stream");
-        };
         let frame = next_raw_frame(
-            latest,
+            &mut self.latest,
             &mut self.cursor_latest,
             self.last_cursor_serial,
             &self.pipewire_error,
@@ -1677,76 +1605,6 @@ impl NativePipewireCapture {
         .await?;
         self.last_encoded_serial = frame.serial;
         Ok(frame)
-    }
-
-    async fn next_encoded_frame(
-        &mut self,
-        max_width: u32,
-        max_height: u32,
-    ) -> Result<CapturedFrame> {
-        if matches!(&self.latest, NativePipewireFrames::Cpu(_)) {
-            let frame = self.next_frame().await?;
-            return Ok(CapturedFrame {
-                frame: EncoderInputFrame::Rgb(resize_rgb_image_to_fit(
-                    raw_frame_to_rgb_image(&frame)?,
-                    max_width,
-                    max_height,
-                )),
-            });
-        }
-        let NativePipewireFrames::DmaBuf(latest) = &mut self.latest else {
-            unreachable!("PipeWire frame source was checked above");
-        };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(err) = self
-                .pipewire_error
-                .lock()
-                .expect("PipeWire error mutex poisoned")
-                .clone()
-            {
-                bail!("PipeWire stream failed: {err}");
-            }
-            if let Some(frame) = latest.borrow().clone()
-                && frame.serial() != self.last_encoded_serial
-            {
-                self.last_encoded_serial = frame.serial();
-                return match frame {
-                    PipewireVideoFrame::Cpu(frame) => Ok(CapturedFrame {
-                        frame: EncoderInputFrame::Rgb(resize_rgb_image_to_fit(
-                            raw_frame_to_rgb_image(&frame)?,
-                            max_width,
-                            max_height,
-                        )),
-                    }),
-                    PipewireVideoFrame::DmaBuf(frame) => {
-                        let (output_width, output_height) =
-                            fit_even_dimensions(frame.width, frame.height, max_width, max_height);
-                        Ok(CapturedFrame {
-                            frame: EncoderInputFrame::DmaBuf(DmaBufInputFrame {
-                                fd: Arc::clone(&frame.fd),
-                                release: frame.release.clone(),
-                                offset: frame.offset,
-                                size: frame.size,
-                                stride: usize::try_from(frame.stride)
-                                    .context("PipeWire DMA-BUF stride is negative")?,
-                                drm_format: frame.drm_format,
-                                modifier: frame.modifier,
-                                source_width: frame.width,
-                                source_height: frame.height,
-                                output_width,
-                                output_height,
-                            }),
-                        })
-                    }
-                };
-            }
-            if Instant::now() >= deadline {
-                bail!("timed out waiting for a PipeWire frame from portal stream");
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let _ = timeout(remaining, latest.changed()).await;
-        }
     }
 }
 
@@ -1965,47 +1823,6 @@ fn report_capture_rate(meter: &mut CaptureRateMeter, cursor_changed: bool, label
             "compositor capture rate"
         );
     }
-}
-
-fn maybe_emit_pipewire_video_cursor(
-    user_data: &mut PipewireVideoUserData,
-    buffer: *const spa::sys::spa_buffer,
-    source_width: u32,
-    source_height: u32,
-) -> bool {
-    let _ =
-        log_pipewire_buffer_metas_once(buffer, &mut user_data.cursor_meta_logged, "PipeWire video");
-    match pipewire_cursor_metadata_gate(
-        buffer,
-        user_data.require_cursor_metadata,
-        &mut user_data.cursor_meta_verified,
-        &mut user_data.cursor_meta_missing_since,
-        Instant::now(),
-    ) {
-        PipewireCursorMetadataGate::Ready => {}
-        PipewireCursorMetadataGate::Pending => return false,
-        PipewireCursorMetadataGate::Fatal => {
-            record_pipewire_video_error(
-                user_data,
-                "PipeWire video buffer does not include SPA_META_Cursor while --require-cursor-metadata is set"
-                    .to_string(),
-            );
-            return false;
-        }
-    }
-    let sample = pipewire_cursor_sample(
-        buffer,
-        source_width,
-        source_height,
-        &mut user_data.cursor_serial,
-        &mut user_data.last_cursor_state,
-    );
-    let changed = sample.is_some();
-    if let Some(sample) = sample {
-        let _ = user_data.cursor_latest.send(Some(sample));
-    }
-    report_capture_rate(&mut user_data.rate_meter, changed, "PipeWire video");
-    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2303,63 +2120,6 @@ fn pipewire_meta_type_name(type_: u32) -> &'static str {
         x if x == spa::sys::SPA_META_Control => "Control",
         x if x == spa::sys::SPA_META_Busy => "Busy",
         _ => "Unknown",
-    }
-}
-
-#[derive(Clone)]
-enum PipewireVideoFrame {
-    Cpu(RawFrame),
-    DmaBuf(DmaBufFrame),
-}
-
-impl PipewireVideoFrame {
-    fn serial(&self) -> u64 {
-        match self {
-            Self::Cpu(frame) => frame.serial,
-            Self::DmaBuf(frame) => frame.serial,
-        }
-    }
-}
-
-#[derive(Clone)]
-struct DmaBufFrame {
-    serial: u64,
-    width: u32,
-    height: u32,
-    fd: Arc<OwnedFd>,
-    release: FrameRelease,
-    offset: usize,
-    size: usize,
-    stride: i32,
-    drm_format: u32,
-    modifier: u64,
-}
-
-struct PipewireBufferLease {
-    sender: pw::channel::Sender<usize>,
-    buffer: usize,
-    released: AtomicBool,
-}
-
-impl PipewireBufferLease {
-    fn new(sender: pw::channel::Sender<usize>, buffer: *mut pw::sys::pw_buffer) -> Self {
-        Self {
-            sender,
-            buffer: buffer as usize,
-            released: AtomicBool::new(false),
-        }
-    }
-
-    fn release(&self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
-            let _ = self.sender.send(self.buffer);
-        }
-    }
-}
-
-impl Drop for PipewireBufferLease {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -3086,34 +2846,6 @@ fn start_pipewire_thread(
     Ok(stop)
 }
 
-fn start_pipewire_video_thread(
-    config: PipewireThreadConfig,
-    latest: watch::Sender<Option<PipewireVideoFrame>>,
-    cursor_latest: watch::Sender<Option<PipewireCursorSample>>,
-) -> Result<PipewireThreadStop> {
-    let thread_error = Arc::new(Mutex::new(None::<String>));
-    let thread_error_for_spawn = thread_error.clone();
-    let mainloop_ptr = config.mainloop_ptr_out.clone();
-    let handle = std::thread::Builder::new()
-        .name("glacialcast-pipewire-video".to_string())
-        .spawn(move || {
-            if let Err(err) = run_pipewire_video_loop(config, latest, cursor_latest) {
-                let mut slot = thread_error_for_spawn.lock().expect("error mutex poisoned");
-                *slot = Some(err.to_string());
-            }
-        })?;
-    std::thread::sleep(Duration::from_millis(25));
-    let mut stop = PipewireThreadStop {
-        mainloop_ptr,
-        handle: Some(handle),
-    };
-    if let Some(err) = thread_error.lock().expect("error mutex poisoned").clone() {
-        stop.stop();
-        bail!("PipeWire video thread failed to start: {err}");
-    }
-    Ok(stop)
-}
-
 // A paused source can resume or disconnect. A disconnected source will
 // never wake picture consumers again, regardless of the preceding state.
 fn pipewire_stream_failure(state: pw::stream::StreamState) -> Option<String> {
@@ -3596,363 +3328,6 @@ fn copy_pipewire_frame(
     let _ = user_data.latest.send(Some(frame));
 }
 
-fn run_pipewire_video_loop(
-    config: PipewireThreadConfig,
-    latest: watch::Sender<Option<PipewireVideoFrame>>,
-    cursor_latest: watch::Sender<Option<PipewireCursorSample>>,
-) -> Result<()> {
-    let PipewireThreadConfig {
-        node_id,
-        width,
-        height,
-        // This loop forwards the DMA-BUF to the encoder, which scales it
-        // itself through VA-API video processing, so there is nothing to
-        // shrink during readback here.
-        target_width: _target_width,
-        target_height: _target_height,
-        remote,
-        fps,
-        cursor_hz,
-        require_cursor_metadata,
-        gpu_device: _,
-        pipewire_error,
-        mainloop_ptr_out,
-    } = config;
-    let use_target_object = matches!(&remote, PipewireRemote::PortalFd(_));
-    pw::init();
-
-    let mainloop = pw::main_loop::MainLoopBox::new(None)?;
-    let context = pw::context::ContextBox::new(mainloop.loop_(), None)?;
-    let core = match remote {
-        PipewireRemote::PortalFd(fd) => context.connect_fd(fd, None)?,
-        PipewireRemote::Default => context.connect(None)?,
-    };
-    let portal_target = discover_portal_target_object(&mainloop, &core, node_id)?;
-    let mainloop_ptr = mainloop.as_raw_ptr() as usize;
-    let _published_mainloop =
-        PublishedPipewireMainloop::new(mainloop_ptr_out.clone(), mainloop_ptr);
-    let data = PipewireVideoUserData {
-        format: Default::default(),
-        latest,
-        cursor_latest,
-        error: pipewire_error,
-        expected_width: width,
-        expected_height: height,
-        min_frame_interval: Duration::from_secs_f64(1.0 / fps.clamp(0.5, 15.0)),
-        require_cursor_metadata,
-        next_frame_due: None,
-        last_cursor_state: None,
-        cursor_meta_missing_since: None,
-        cursor_meta_verified: false,
-        mainloop_ptr,
-        first_frame_logged: false,
-        cursor_meta_logged: false,
-        rate_meter: CaptureRateMeter::new(Instant::now()),
-        serial: 0,
-        cursor_serial: 0,
-    };
-
-    let mut stream_properties = properties! {
-            *pw::keys::MEDIA_TYPE => "Video",
-            *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Screen",
-    };
-    if use_target_object && let Some(target_object) = &portal_target.target_object {
-        stream_properties.insert("target.object", target_object.clone());
-    }
-    let stream = pw::stream::StreamBox::new(&core, "glacialcast-screen-video", stream_properties)?;
-    let (buffer_release_tx, buffer_release_rx) = pw::channel::channel::<usize>();
-    let stream_ptr = stream.as_raw_ptr() as usize;
-    let _buffer_release = buffer_release_rx.attach(mainloop.loop_(), move |buffer| {
-        // SAFETY: the channel is attached to the owning PipeWire main loop;
-        // `stream` outlives this receiver and each value is a buffer explicitly
-        // deferred from that same stream.
-        unsafe {
-            pw::sys::pw_stream_queue_buffer(
-                stream_ptr as *mut pw::sys::pw_stream,
-                buffer as *mut pw::sys::pw_buffer,
-            );
-        }
-    });
-    let buffer_release_for_process = buffer_release_tx.clone();
-
-    let _listener = stream
-        .add_local_listener_with_user_data(data)
-        .state_changed(|_, user_data, old, new| {
-            info!(?old, ?new, "PipeWire video stream state changed");
-            if let pw::stream::StreamState::Error(error) = new {
-                record_pipewire_video_error(user_data, error);
-            }
-        })
-        .param_changed(move |stream, user_data, id, param| {
-            let Some(param) = param else {
-                return;
-            };
-            if id != pw::spa::param::ParamType::Format.as_raw() {
-                return;
-            }
-
-            let Ok((media_type, media_subtype)) = pw::spa::param::format_utils::parse_format(param)
-            else {
-                return;
-            };
-            if media_type != pw::spa::param::format::MediaType::Video
-                || media_subtype != pw::spa::param::format::MediaSubtype::Raw
-            {
-                return;
-            }
-
-            if let Err(err) = user_data.format.parse(param) {
-                warn!(?err, "failed to parse PipeWire video format");
-                return;
-            }
-            let size = user_data.format.size();
-            if !negotiated_size_matches_source(
-                (user_data.expected_width, user_data.expected_height),
-                (size.width, size.height),
-            ) {
-                let message = format!(
-                    "portal selected {}x{} node {node_id}, but PipeWire video negotiated {}x{}; refusing likely wrong source",
-                    user_data.expected_width, user_data.expected_height, size.width, size.height
-                );
-                warn!(message, "PipeWire video negotiated an unexpected source size");
-                record_pipewire_video_error(user_data, message);
-                return;
-            }
-            if drm_fourcc_for_video_format(user_data.format.format()).is_none() {
-                let message = format!(
-                    "PipeWire video negotiated unsupported DMA-BUF raw format {:?}",
-                    user_data.format.format()
-                );
-                warn!(%message);
-                record_pipewire_video_error(user_data, message);
-                return;
-            }
-            match build_buffers_param_pod(
-                user_data.format.format(),
-                size.width,
-                size.height,
-                user_data.format.modifier(),
-            ) {
-                Ok(buffer_param_bytes) => {
-                    update_pipewire_buffer_params_with_metadata(
-                        stream,
-                        buffer_param_bytes,
-                        "PipeWire video",
-                    );
-                }
-                Err(err) => warn!(?err, "failed to serialize PipeWire video buffer params"),
-            }
-            let framerate = user_data.format.framerate();
-            info!(
-                format = ?user_data.format.format(),
-                width = size.width,
-                height = size.height,
-                framerate = %format!("{}/{}", framerate.num, framerate.denom),
-                flags = ?user_data.format.flags(),
-                modifier = user_data.format.modifier(),
-                has_modifier = format_param_has_video_modifier(param),
-                "negotiated PipeWire video DMA-BUF format"
-            );
-        })
-        .process(move |stream, user_data| {
-            let Some(mut buffer) = DequeuedPipewireBuffer::dequeue(stream) else {
-                return;
-            };
-            let video_size = user_data.format.size();
-            if video_size.width == 0 || video_size.height == 0 {
-                return;
-            }
-            if !maybe_emit_pipewire_video_cursor(
-                user_data,
-                buffer.spa_buffer_ptr(),
-                video_size.width,
-                video_size.height,
-            ) {
-                return;
-            }
-            let datas = buffer.datas_mut();
-            if datas.is_empty() {
-                return;
-            }
-            let data = &mut datas[0];
-            let video_format = user_data.format.format();
-            let Some(raw_format) = raw_frame_format_for_video_format(video_format) else {
-                warn!(format = ?video_format, "unsupported PipeWire video format");
-                return;
-            };
-            let Some(drm_format) = drm_fourcc_for_video_format(video_format) else {
-                warn!(format = ?video_format, "unsupported PipeWire DRM video format");
-                return;
-            };
-            let (offset, chunk_size, stride) = {
-                let chunk = data.chunk();
-                if chunk.stride() <= 0 {
-                    return;
-                }
-                (
-                    chunk.offset() as usize,
-                    chunk.size() as usize,
-                    chunk.stride() as usize,
-                )
-            };
-            let data_type = data.type_();
-            let expected_size =
-                expected_frame_size_from_stride(raw_format, stride, video_size.width, video_size.height);
-            let size = match (data_type, expected_size) {
-                (spa::buffer::DataType::DmaBuf, Some(expected)) if chunk_size < expected => expected,
-                (_, Some(expected)) if chunk_size == 0 => expected,
-                _ => chunk_size,
-            };
-            let now = Instant::now();
-            let Some(next_frame_due) =
-                next_frame_due(user_data.next_frame_due, now, user_data.min_frame_interval)
-            else {
-                return;
-            };
-            user_data.next_frame_due = Some(next_frame_due);
-
-            let fd = data.fd();
-            let map_offset = data.as_raw().mapoffset as usize;
-            let total_offset = match map_offset.checked_add(offset) {
-                Some(offset) => offset,
-                None => return,
-            };
-            user_data.serial = user_data.serial.wrapping_add(1);
-            if data_type == spa::buffer::DataType::DmaBuf {
-                let Some(owned_fd) = dup_fd(fd) else {
-                    warn!(fd, "failed to duplicate PipeWire DMA-BUF fd");
-                    return;
-                };
-                if !user_data.first_frame_logged {
-                    user_data.first_frame_logged = true;
-                    info!(
-                        fd,
-                        offset = total_offset,
-                        size,
-                        stride,
-                        modifier = user_data.format.modifier(),
-                        drm_format = drm_fourcc_name(drm_format),
-                        "PipeWire video delivered DMA-BUF frame for VAAPI import"
-                    );
-                }
-                let buffer_ptr = buffer.defer_queue();
-                let lease = Arc::new(PipewireBufferLease::new(
-                    buffer_release_for_process.clone(),
-                    buffer_ptr,
-                ));
-                let release = FrameRelease::new({
-                    let lease = Arc::clone(&lease);
-                    move || lease.release()
-                });
-                let frame = DmaBufFrame {
-                    serial: user_data.serial,
-                    width: video_size.width,
-                    height: video_size.height,
-                    fd: Arc::new(owned_fd),
-                    release,
-                    offset: total_offset,
-                    size,
-                    stride: stride as i32,
-                    drm_format,
-                    modifier: user_data.format.modifier(),
-                };
-                let _ = user_data.latest.send(Some(PipewireVideoFrame::DmaBuf(frame)));
-                return;
-            }
-
-            let frame_data = match data.data() {
-                Some(bytes) => {
-                    if offset.saturating_add(size) > bytes.len() {
-                        return;
-                    }
-                    bytes[offset..offset + size].to_vec()
-                }
-                None => {
-                    let Some(mapped) = mmap_fd_slice(fd, total_offset, size, false) else {
-                        warn!(
-                            ?data_type,
-                            fd,
-                            offset = total_offset,
-                            size,
-                            "PipeWire video delivered non-DMA-BUF memory that could not be read"
-                        );
-                        return;
-                    };
-                    mapped
-                }
-            };
-            if !user_data.first_frame_logged {
-                user_data.first_frame_logged = true;
-                info!(
-                    ?data_type,
-                    offset = total_offset,
-                    size,
-                    stride,
-                    "PipeWire video delivered CPU-readable frame"
-                );
-            }
-            let frame = RawFrame {
-                serial: user_data.serial,
-                width: video_size.width,
-                height: video_size.height,
-                stride,
-                format: raw_format,
-                data: frame_data,
-            };
-            let _ = user_data.latest.send(Some(PipewireVideoFrame::Cpu(frame)));
-        })
-        .register()?;
-
-    let pipewire_fps = pipewire_capture_rate(fps, cursor_hz);
-    let format_param_bytes =
-        build_pipewire_video_format_pods_from_node_formats(&portal_target.enum_format_pods)?;
-    let format_param_bytes = if format_param_bytes.is_empty() {
-        vec![build_default_pipewire_format_pod(
-            width,
-            height,
-            pipewire_fps,
-        )?]
-    } else {
-        info!(
-            advertised_count = portal_target.enum_format_pods.len(),
-            offered_count = format_param_bytes.len(),
-            "using PipeWire DMA-BUF formats from selected portal node"
-        );
-        format_param_bytes
-    };
-    let mut params = format_param_bytes
-        .iter()
-        .map(|bytes| {
-            spa::pod::Pod::from_bytes(bytes).context("failed to build PipeWire video format pod")
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let stream_flags = pw::stream::StreamFlags::AUTOCONNECT;
-    info!(
-        ?stream_flags,
-        node_id,
-        target_object = ?portal_target.target_object,
-        pipewire_fps,
-        frame_fps = fps,
-        cursor_hz,
-        "connecting PipeWire portal video stream"
-    );
-    stream.connect(
-        spa::utils::Direction::Input,
-        if use_target_object && portal_target.target_object.is_some() {
-            None
-        } else {
-            Some(node_id)
-        },
-        stream_flags,
-        &mut params,
-    )?;
-
-    mainloop.run();
-    Ok(())
-}
-
 fn build_pipewire_format_pods_from_node_formats(
     advertised_pods: &[Vec<u8>],
     fps: f64,
@@ -4029,38 +3404,6 @@ fn build_pipewire_format_pods_from_node_formats(
             cpu_count,
             skipped_modifier_count, "prepared PipeWire format offers from selected portal node"
         );
-    }
-    Ok(out)
-}
-
-fn build_pipewire_video_format_pods_from_node_formats(
-    advertised_pods: &[Vec<u8>],
-) -> Result<Vec<Vec<u8>>> {
-    let mut out = Vec::new();
-    for bytes in advertised_pods {
-        let Some(pod) = spa::pod::Pod::from_bytes(bytes) else {
-            continue;
-        };
-        let Ok((media_type, media_subtype)) = spa::param::format_utils::parse_format(pod) else {
-            continue;
-        };
-        if media_type != spa::param::format::MediaType::Video
-            || media_subtype != spa::param::format::MediaSubtype::Raw
-        {
-            continue;
-        }
-        let mut info = spa::param::video::VideoInfoRaw::new();
-        if info.parse(pod).is_err() {
-            continue;
-        }
-        if drm_fourcc_for_video_format(info.format()).is_none() {
-            warn!(
-                format = ?info.format(),
-                "skipping PipeWire format that cannot be represented as DRM PRIME"
-            );
-            continue;
-        }
-        out.push(bytes.clone());
     }
     Ok(out)
 }
@@ -4859,21 +4202,6 @@ fn mmap_fd_slice(fd: RawFd, offset: usize, size: usize, sync_dmabuf: bool) -> Op
     Some(out)
 }
 
-fn dup_fd(fd: RawFd) -> Option<OwnedFd> {
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: `dup(2)` accepts an integer descriptor and returns an error for
-    // an invalid one; no pointer or Rust borrow crosses the FFI boundary.
-    let duplicated = unsafe { libc::dup(fd) };
-    if duplicated < 0 {
-        return None;
-    }
-    // SAFETY: a non-negative result from `dup` is a new descriptor owned by
-    // the caller and may be transferred into exactly one `OwnedFd`.
-    Some(unsafe { OwnedFd::from_raw_fd(duplicated) })
-}
-
 fn sync_dmabuf_read(fd: RawFd, end: bool) {
     let flags = DMA_BUF_SYNC_READ | if end { DMA_BUF_SYNC_END } else { 0 };
     let sync = DmaBufSync { flags };
@@ -5216,20 +4544,6 @@ fn format_prop_pairs(props: &[(String, String)]) -> String {
     entries.join(", ")
 }
 
-/// Decides whether the compositor frame arriving at `now` is sampled, returning the next due
-/// time when it is. Called for every PipeWire buffer before any copy or readback.
-///
-/// The schedule advances by whole intervals rather than from `now`, so waiting for the next
-/// compositor frame does not lower the long-run rate. After a stall it restarts from `now`
-/// instead of sampling a burst.
-fn next_frame_due(due: Option<Instant>, now: Instant, interval: Duration) -> Option<Instant> {
-    match due {
-        Some(due) if now < due => None,
-        Some(due) if now < due + interval => Some(due + interval),
-        _ => Some(now + interval),
-    }
-}
-
 /// Whether a negotiated PipeWire buffer size is the compositor-reported source under one uniform
 /// scale, checked before any frame of a newly negotiated stream is accepted.
 ///
@@ -5347,41 +4661,7 @@ impl CaptureRateMeter {
     }
 }
 
-struct PipewireVideoUserData {
-    format: spa::param::video::VideoInfoRaw,
-    latest: watch::Sender<Option<PipewireVideoFrame>>,
-    cursor_latest: watch::Sender<Option<PipewireCursorSample>>,
-    error: Arc<Mutex<Option<String>>>,
-    expected_width: u32,
-    expected_height: u32,
-    min_frame_interval: Duration,
-    require_cursor_metadata: bool,
-    next_frame_due: Option<Instant>,
-    last_cursor_state: Option<PipewireCursorState>,
-    cursor_meta_missing_since: Option<Instant>,
-    cursor_meta_verified: bool,
-    mainloop_ptr: usize,
-    first_frame_logged: bool,
-    cursor_meta_logged: bool,
-    rate_meter: CaptureRateMeter,
-    serial: u64,
-    cursor_serial: u64,
-}
-
 fn record_pipewire_error(user_data: &PipewireUserData, message: String) {
-    let mut slot = user_data
-        .error
-        .lock()
-        .expect("PipeWire error mutex poisoned");
-    *slot = Some(message);
-    // SAFETY: user data and its main-loop pointer are created and destroyed on
-    // the same capture thread, and callbacks cannot outlive that main loop.
-    unsafe {
-        pw::sys::pw_main_loop_quit(user_data.mainloop_ptr as *mut _);
-    }
-}
-
-fn record_pipewire_video_error(user_data: &PipewireVideoUserData, message: String) {
     let mut slot = user_data
         .error
         .lock()
@@ -5807,56 +5087,6 @@ mod tests {
         assert_eq!(parse_update_rate("15").unwrap(), 15.0);
         assert!(parse_update_rate("0.25").is_err());
         assert!(parse_update_rate("16").is_err());
-    }
-
-    /// Counts the frames sampled from a compositor that presents one every `frame_period`.
-    fn sampled_frames(frame_period: Duration, interval: Duration, span: Duration) -> u32 {
-        let start = Instant::now();
-        let mut due = None;
-        let mut sampled = 0;
-        let mut elapsed = Duration::ZERO;
-        while elapsed < span {
-            if let Some(next) = next_frame_due(due, start + elapsed, interval) {
-                due = Some(next);
-                sampled += 1;
-            }
-            elapsed += frame_period;
-        }
-        sampled
-    }
-
-    #[test]
-    fn sampling_rate_does_not_drift_by_a_compositor_frame() {
-        // At 165 Hz the eleventh frame lands just short of a 15 fps interval. Sampling "one
-        // interval after the last sample" therefore took every twelfth: 13.75 fps, 138 frames.
-        let sampled = sampled_frames(
-            Duration::from_nanos(6_060_606),
-            Duration::from_micros(66_667),
-            Duration::from_secs(10),
-        );
-        assert!(
-            (149..=151).contains(&sampled),
-            "ten seconds at 15 fps must sample 150 frames, sampled {sampled}"
-        );
-    }
-
-    #[test]
-    fn sampling_does_not_burst_after_a_stall() {
-        let start = Instant::now();
-        let interval = Duration::from_millis(100);
-        let due = next_frame_due(None, start, interval);
-        let after_stall = start + Duration::from_secs(5);
-        let resumed = next_frame_due(due, after_stall, interval);
-        assert_eq!(
-            resumed,
-            Some(after_stall + interval),
-            "the schedule must restart from the first frame after a stall"
-        );
-        assert_eq!(
-            next_frame_due(resumed, after_stall + Duration::from_millis(10), interval),
-            None,
-            "a frame inside the restarted interval must be skipped"
-        );
     }
 
     fn raw_frame(serial: u64) -> RawFrame {
