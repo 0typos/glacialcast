@@ -232,8 +232,8 @@ def run_gate(home, stack):
     assert env["DBUS_SESSION_BUS_ADDRESS"] != os.environ.get("DBUS_SESSION_BUS_ADDRESS")
     assert env["XDG_RUNTIME_DIR"] != os.environ.get("XDG_RUNTIME_DIR")
 
-    def spawn(*args):
-        process = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL)
+    def spawn(*args, **extra_env):
+        process = subprocess.Popen(args, env=env | extra_env, stdout=subprocess.DEVNULL)
         stack.callback(terminate, process)
         return process
 
@@ -314,9 +314,27 @@ def run_gate(home, stack):
     focus.bind(str(runtime / "focus"))
     focus.listen(1)
     env.update(XDG_CURRENT_DESKTOP="niri", NIRI_SOCKET=str(runtime / "focus"))
-    service = spawn(BINARY, "share", "serve", "--port", "0")
+
+    # A failed notification must not leave behind a stale control endpoint.
     control = runtime / "glacialcast-share/control.json"
-    wait(control.exists, "control endpoint")
+    start = (BINARY, "share", "serve", "--port", "0")
+    failed = subprocess.run(
+        start,
+        env=env | {"NOTIFY_SOCKET": str(runtime / "missing")},
+        check=False,
+        capture_output=True,
+        timeout=5,
+    )
+    assert failed.returncode and b"notifying systemd" in failed.stderr
+    assert not control.exists()
+
+    # Type=notify must guarantee an immediate status call works. The restart
+    # below also exercises a foreground run outside systemd.
+    ready = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+    ready.settimeout(5)
+    ready.bind(str(runtime / "notify"))
+    service = spawn(*start, NOTIFY_SOCKET=ready.getsockname())
+    assert ready.recv(64) == b"READY=1"
     admin = json.loads(control.read_text())
     status = cli("status")
     assert status.startswith("Idle")

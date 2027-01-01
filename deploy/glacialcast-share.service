@@ -8,7 +8,7 @@ StartLimitIntervalSec=120
 StartLimitBurst=5
 
 [Service]
-Type=simple
+Type=notify
 ExecStart=/usr/local/bin/gcpub share serve
 Restart=on-failure
 RestartSec=5

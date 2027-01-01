@@ -5,6 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${repo_root}"
 
 grep -Fq -- '--foreground' deploy/gcpub.service
+grep -Fxq 'Type=notify' deploy/glacialcast-share.service
 grep -Fxq 'ExecStart=/usr/local/bin/gcpub share serve' deploy/glacialcast-share.service
 grep -Fq -- '--publisher-addr' deploy/gcrelay.service
 grep -Fq -- '--viewer-addr' deploy/gcrelay.service
@@ -16,7 +17,7 @@ fi
 
 if command -v systemd-analyze >/dev/null; then
   for binary in gcrelay gcpub; do
-    [[ -x "target/release/${binary}" ]] || cargo build --release --locked -p "${binary}" >&2
+    [[ -x "target/release/${binary}" ]] || cargo build --release --locked --target-dir target -p "${binary}" >&2
   done
   work_dir="$(mktemp -d /tmp/glacialcast-systemd.XXXXXX)"
   trap 'find "${work_dir}" -depth -delete 2>/dev/null || true' EXIT
@@ -31,4 +32,4 @@ if command -v systemd-analyze >/dev/null; then
   systemd-analyze --user verify "${work_dir}/glacialcast-share.service"
 fi
 
-echo "PASS: native systemd units use current commands and validate"
+echo "PASS: browser and native systemd units use current commands and validate"

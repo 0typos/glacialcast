@@ -24,9 +24,11 @@ can seek through retained history and return to live playback.
 
 ## Direct browser service
 
-`gcpub share serve` starts idle with the graphical session. The desktop
-page and CLI send the same bounded commands to a random loopback port using
-a per-process token from a private runtime file. Only settings persist.
+`gcpub share serve` starts idle with the graphical session. Once both
+loopback listeners are bound and the private control file is in place,
+the service signals readiness to systemd. The desktop page and CLI can
+then immediately send the same bounded commands to the random admin port
+using the per-process token in that file. Only settings persist.
 Start freezes the selection and waits for pictures from all sources. Stop,
 source loss and service restart end the invitation and all viewer grants.
 Only the viewer listener is reachable through the local HTTPS proxy.

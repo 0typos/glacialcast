@@ -4,6 +4,13 @@ use std::{
     fmt::Write,
     fs, io,
     net::Ipv4Addr,
+    os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            ffi::OsStrExt,
+            net::{SocketAddr, UnixDatagram},
+        },
+    },
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -416,6 +423,21 @@ fn site(page: &'static str, javascript: &'static str) -> Router<Arc<Service>> {
         )
 }
 
+// A single datagram completes Type=notify startup. Foreground runs have no socket.
+fn notify_ready() -> io::Result<()> {
+    let Some(socket) = env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let address = match socket.as_bytes().strip_prefix(b"@") {
+        Some(name) => SocketAddr::from_abstract_name(name)?,
+        None => SocketAddr::from_pathname(socket)?,
+    };
+    let sender = UnixDatagram::unbound()?;
+    sender.set_nonblocking(true)?;
+    sender.send_to_addr(b"READY=1", &address)?;
+    Ok(())
+}
+
 pub(super) async fn serve(port: u16) -> Result<()> {
     let path = settings_path()?;
     let control_path = Control::path()?;
@@ -462,6 +484,10 @@ pub(super) async fn serve(port: u16) -> Result<()> {
         &serde_json::to_vec(&service.control)?,
         CONTROL_LIMIT,
     )?;
+    if let Err(error) = notify_ready() {
+        fs::remove_file(control_path)?;
+        return Err(error).context("notifying systemd that sharing is ready");
+    }
     let result = tokio::select! {
         r = axum::serve(viewers, public) => r,
         r = axum::serve(admin, local) => r,
