@@ -37,7 +37,7 @@ run_script() {
   local script="$1" argument="$2"
   GLACIALCAST_CALL_LOG="${work_dir}/calls.log" \
     PATH="${work_dir}/bin:${PATH}" \
-    sh "${script}" "${argument}" >/dev/null 2>&1 || true
+    sh "${script}" "${argument}" >/dev/null
 }
 
 # Installing must not enable or start anything, on either packaging system.
@@ -84,62 +84,78 @@ for argument in 0 remove; do
   }
 done
 
-# Contents, checked against whichever tooling this host has.
-rpm_package="$(find "${dist_dir}" -name 'gcrelay*.rpm' -print -quit)"
-deb_package="$(find "${dist_dir}" -name 'gcrelay*.deb' -print -quit)"
-client_rpm="$(find "${dist_dir}" -name 'gcpub*.rpm' -print -quit)"
-client_deb="$(find "${dist_dir}" -name 'gcpub*.deb' -print -quit)"
-
+# Read the generated DEBs with binutils, which the package build already
+# needs. A Fedora build host typically has no dpkg.
 expect_paths() {
-  local listing="$1"
+  local listing="$1" path
   shift
   for path in "$@"; do
-    grep -Fq "${path}" <<<"${listing}" || {
+    grep -Fxq "${path}" <<<"${listing}" || {
       echo "package is missing ${path}" >&2
       exit 1
     }
   done
 }
 
-if [[ -n "${rpm_package}" ]] && command -v rpm >/dev/null; then
-  listing="$(rpm -qlp "${rpm_package}" 2>/dev/null)"
+check_client() {
+  local listing="$1" requires="$2" library
   expect_paths "${listing}" \
-    /usr/bin/gcrelay \
-    /usr/lib/systemd/system/gcrelay.service
-  # A live configuration would overwrite admission policy on upgrade. Only the
-  # example belongs here.
-  ! grep -q '^/etc/glacialcast/relay.toml$' <<<"${listing}" || {
-    echo "the relay package ships a live /etc/glacialcast/relay.toml" >&2
-    exit 1
-  }
-  # The relay must not drag a graphics stack onto a headless host.
-  requires="$(rpm -qp --requires "${client_rpm:-${rpm_package}}" 2>/dev/null)"
-  if [[ -n "${client_rpm}" ]]; then
-    expect_paths "$(rpm -qlp "${client_rpm}" 2>/dev/null)" \
-      /usr/lib/systemd/user/glacialcast-share.service \
-      /usr/share/doc/gcpub/share.toml.example
-    grep -q 'pipewire' <<<"${requires}" || {
-      echo "the publisher package does not depend on PipeWire" >&2
+    /usr/bin/gcpub /usr/bin/gcview \
+    /usr/lib/systemd/user/gcpub.service \
+    /usr/lib/systemd/user/glacialcast-share.service \
+    /usr/share/doc/gcpub/README.md \
+    /usr/share/doc/gcpub/docs/internet-deployment.md \
+    /usr/share/doc/gcpub/docs/native-streaming.md \
+    /usr/share/doc/gcpub/share.toml.example \
+    /usr/share/doc/gcpub/packaging/share.toml.example
+  for library in pipewire 'libstdc++' gbm; do
+    grep -Fq "${library}" <<<"${requires}" || {
+      echo "the desktop package lacks a dependency on ${library}" >&2
       exit 1
     }
+  done
+}
+
+check_server() {
+  local listing="$1" requires="$2"
+  expect_paths "${listing}" /usr/bin/gcrelay /usr/lib/systemd/system/gcrelay.service
+  if grep -Fxq /etc/glacialcast/relay.toml <<<"${listing}"; then
+    echo "the relay package ships a live /etc/glacialcast/relay.toml" >&2
+    exit 1
   fi
-  server_requires="$(rpm -qp --requires "${rpm_package}" 2>/dev/null)"
-  ! grep -qE 'pipewire|mesa' <<<"${server_requires}" || {
+  if grep -Eq 'pipewire|mesa|gbm' <<<"${requires}"; then
     echo "the relay package depends on a graphics stack it never calls" >&2
     exit 1
-  }
-fi
-
-if [[ -n "${deb_package}" ]] && command -v dpkg >/dev/null; then
-  listing="$(dpkg -c "${deb_package}" 2>/dev/null | awk '{print $6}')"
-  expect_paths "${listing}" \
-    ./usr/bin/gcrelay \
-    ./usr/lib/systemd/system/gcrelay.service
-  if [[ -n "${client_deb}" ]]; then
-    expect_paths "$(dpkg -c "${client_deb}" | awk '{print $6}')" \
-      ./usr/lib/systemd/user/glacialcast-share.service \
-      ./usr/share/doc/gcpub/share.toml.example
   fi
-fi
+}
 
-echo "PASS: packages install files without enabling anything, and split their dependencies"
+shopt -s nullglob
+for component in gcpub gcrelay; do
+  for format in deb rpm; do
+    packages=("${dist_dir}/${component}"*."${format}")
+    if (( ${#packages[@]} != 1 )); then
+      echo "expected one ${component} ${format} package in ${dist_dir}, found ${#packages[@]}. Use a fresh GLACIALCAST_DIST_DIR." >&2
+      exit 1
+    fi
+    package="${packages[0]}"
+    if [[ "${format}" == deb ]]; then
+      listing="$(ar p "${package}" data.tar.gz | tar -tzf - | sed 's#^\./#/#')"
+      control="$(ar p "${package}" control.tar.gz | tar -xzOf - ./control)"
+      requires="$(grep '^Depends:' <<<"${control}")"
+      if grep -Fq 'libopenh264-7' <<<"${control}"; then
+        echo "OpenH264 ABI 7 is incompatible with the native publisher" >&2
+        exit 1
+      fi
+    else
+      listing="$(rpm -qlp "${package}")"
+      requires="$(rpm -qp --requires "${package}")"
+    fi
+    if [[ "${component}" == gcpub ]]; then
+      check_client "${listing}" "${requires}"
+    else
+      check_server "${listing}" "${requires}"
+    fi
+  done
+done
+
+echo "PASS: desktop and relay RPMs and DEBs ship the expected files and dependencies without starting services"

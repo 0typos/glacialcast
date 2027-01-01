@@ -38,6 +38,7 @@ const packageIds = new Map(
   ]),
 );
 const nativePackages = [
+  ['SPDXRef-Native-GBM', 'GBM'],
   ['SPDXRef-Native-PipeWire', 'PipeWire'],
   ['SPDXRef-Native-OpenH264', 'OpenH264'],
 ].map(([SPDXID, name]) => ({
@@ -49,7 +50,9 @@ const nativePackages = [
   licenseDeclared: 'NOASSERTION',
   copyrightText: 'NOASSERTION',
   primaryPackagePurpose: 'LIBRARY',
-  comment: 'System-provided runtime dependency; exact version is deployment-specific.',
+  comment: name === 'OpenH264'
+    ? 'Native publishing loads libopenh264.so.8. Direct browser sharing uses JPEG.'
+    : 'System-provided runtime dependency. Exact version is deployment-specific.',
 }));
 
 const packages = metadata.packages.map(pkg => ({
@@ -95,13 +98,6 @@ for (const dependency of nativePackages) {
     relatedSpdxElement: dependency.SPDXID,
   });
 }
-const viewer = metadata.packages.find(pkg => pkg.name === 'gcview');
-if (!viewer) throw new Error('workspace does not contain gcview');
-relationships.push({
-  spdxElementId: packageIds.get(viewer.id),
-  relationshipType: 'DEPENDS_ON',
-  relatedSpdxElement: 'SPDXRef-Native-OpenH264',
-});
 
 const document = {
   spdxVersion: 'SPDX-2.3',

@@ -2,30 +2,28 @@
 set -euo pipefail
 
 missing_commands=()
-for command_name in cargo clang pkg-config; do
+for command_name in cargo rustc cc clang pkg-config; do
   if ! command -v "${command_name}" >/dev/null 2>&1; then
     missing_commands+=("${command_name}")
   fi
 done
 
-if (( ${#missing_commands[@]} > 0 )); then
-  echo "missing required commands: ${missing_commands[*]}" >&2
-  exit 1
-fi
-
 missing_modules=()
-if ! pkg-config --exists libpipewire-0.3; then
-  missing_modules+=("libpipewire-0.3")
-fi
-if ! pkg-config --exists gbm; then
-  missing_modules+=("gbm")
+if command -v pkg-config >/dev/null; then
+  for module in libpipewire-0.3 gbm; do
+    pkg-config --exists "${module}" || missing_modules+=("${module}")
+  done
 fi
 
-if (( ${#missing_modules[@]} > 0 )); then
-  echo "missing pkg-config modules: ${missing_modules[*]}" >&2
-  echo "Fedora install command:" >&2
-  echo "  sudo dnf install pipewire-devel mesa-libgbm-devel clang-devel pkgconf-pkg-config" >&2
+if (( ${#missing_commands[@]} + ${#missing_modules[@]} > 0 )); then
+  {
+    (( ${#missing_commands[@]} == 0 )) || echo "missing commands: ${missing_commands[*]}"
+    (( ${#missing_modules[@]} == 0 )) || echo "missing pkg-config modules: ${missing_modules[*]}"
+    echo "Use rustup for the Rust toolchain in rust-toolchain.toml."
+    echo "Fedora: sudo dnf install gcc clang clang-devel pkgconf-pkg-config pipewire-devel mesa-libgbm-devel"
+    echo "Ubuntu: sudo apt install build-essential clang libclang-dev pkg-config libpipewire-0.3-dev libgbm-dev libexpat1-dev"
+  } >&2
   exit 1
 fi
 
-echo "PASS: Rust, Clang, PipeWire, and GBM build prerequisites are available"
+echo "PASS: found the gcpub build commands and the PipeWire and GBM pkg-config modules"

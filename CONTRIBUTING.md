@@ -10,7 +10,7 @@ Keep commits focused and use Conventional Commits:
 
 Examples include `feat(viewer): add retained seek control`,
 `fix(protocol): reject a substituted envelope recipient`, and
-`docs(deploy): explain signed relay admission`. Use `feat`, `fix`, `perf`,
+`docs(deploy): explain relay allowlists`. Use `feat`, `fix`, `perf`,
 `refactor`, `test`, `docs`, `build`, `ci`, `chore`, or `revert`. Mark breaking
 changes with `!` and a `BREAKING CHANGE:` footer when needed. Do not include AI
 attribution or co-author trailers.
@@ -55,7 +55,9 @@ scripts/verify-quality.sh full
 
 The full profile adds real native relay/publisher/viewer process orchestration
 with device-key exchange, decoding across a key rotation and revocation, and
-packaging. Parser changes also run:
+packaging. For direct sharing, also run the [Chrome and Firefox gates](docs/testing-demo-guide.md#direct-browser-sharing).
+For package changes, build and verify the RPM and DEB as described in
+[release operations](docs/release-operations.md). Parser changes also run:
 
 ```sh
 GLACIALCAST_FUZZ_SECONDS=30 scripts/verify-fuzz.sh

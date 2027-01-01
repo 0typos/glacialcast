@@ -39,13 +39,17 @@ for (const name of ['gcpub', 'gcrelay', 'gcview']) {
     throw new Error(`SBOM is missing ${name}`);
   }
 }
-for (const name of ['PipeWire', 'OpenH264']) {
-  if (!document.packages.some(pkg => pkg.name === name)) {
-    throw new Error(`SBOM is missing ${name}`);
+const dependsOn = (app, library) => document.relationships.some(item =>
+  item.relationshipType === 'DEPENDS_ON' &&
+  item.spdxElementId === document.packages.find(pkg => pkg.name === app).SPDXID &&
+  item.relatedSpdxElement === `SPDXRef-Native-${library}`);
+for (const name of ['GBM', 'PipeWire', 'OpenH264']) {
+  if (!document.packages.some(pkg => pkg.name === name) || !dependsOn('gcpub', name)) {
+    throw new Error(`SBOM is missing the publisher's ${name} dependency`);
   }
 }
-if (!document.relationships.some(item => item.relationshipType === 'DEPENDS_ON')) {
-  throw new Error('SBOM contains no dependency relationships');
+if (dependsOn('gcview', 'OpenH264')) {
+  throw new Error('gcview embeds its decoder and requires no system OpenH264');
 }
 NODE
 
@@ -62,4 +66,4 @@ for expected in LICENSE README.md SECURITY.md SBOM.spdx.json \
 done
 
 packaging/verify-systemd.sh
-echo "PASS: native release archive versions, checksum, SBOM, contents, and service units are valid"
+echo "PASS: release archive versions, checksum, SBOM, contents, and service units are valid"

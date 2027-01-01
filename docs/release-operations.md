@@ -3,18 +3,39 @@
 Run `scripts/verify-quality.sh full` from a clean checkout, then build the
 reproducible archive with `scripts/build-release.sh`. Build installable Debian
 and RPM packages with `scripts/build-packages.sh` and inspect them with
-`packaging/verify-packages.sh`. The archive contains
+`packaging/verify-packages.sh`. Use a fresh output directory for each build
+to avoid mixing package versions. The package check needs rpm, ar and tar.
+
+```sh
+export GLACIALCAST_DIST_DIR="$(mktemp -d)"
+scripts/build-packages.sh
+packaging/verify-packages.sh
+```
+
+The archive contains
 `gcpub`, `gcrelay`, `gcview`, configuration examples, operator documentation,
 and an SPDX SBOM. The direct sharing pages are built into `gcpub`. The
 native viewer's loopback gateway is built into `gcview`.
 
 ## Direct browser service
 
-Install the client package or follow the [manual installation steps](internet-deployment.md#install-the-desktop-service).
+Install the [desktop package or manual build](internet-deployment.md#install-the-desktop-service).
 The desktop runs `glacialcast-share.service` behind its local HTTPS proxy.
 Viewers need only a browser. Before upgrading, check `gcpub share status`
 and let any active share finish. Restarting the service invalidates the
 current link and clears playback. Settings survive the restart.
+
+Update the binary and user unit together. After a manual upgrade, retain
+the install prefix used in `ExecStart`. From the idle desktop session, run
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart glacialcast-share.service
+gcpub share status
+gcpub share ui
+```
+
+Confirm `Idle` and the saved settings before starting a new share.
 
 ## Native relay and devices
 

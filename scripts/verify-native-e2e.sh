@@ -57,7 +57,7 @@ for sock in sockets:
 PY
 )
 
-cargo build -p gcrelay -p gcpub -p gcview
+cargo build --locked --target-dir target -p gcrelay -p gcpub -p gcview
 
 target/debug/gcrelay \
   --no-config \
