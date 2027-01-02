@@ -53,7 +53,7 @@ if (dependsOn('gcview', 'OpenH264')) {
 }
 NODE
 
-for expected in LICENSE README.md SECURITY.md SBOM.spdx.json \
+for expected in LICENSE README.md SECURITY.md SBOM.spdx.json scripts/install.py \
   deploy/gcpub.service deploy/gcrelay.service deploy/glacialcast-share.service \
   docs/architecture.md docs/compatibility.md docs/internet-deployment.md docs/native-streaming.md \
   docs/release-operations.md docs/support-matrix.md docs/testing-demo-guide.md \
@@ -65,5 +65,11 @@ for expected in LICENSE README.md SECURITY.md SBOM.spdx.json \
   }
 done
 
+if command -v uv >/dev/null; then
+  uv run --script scripts/verify-install.py "${bundle_root}"
+else
+  python3 scripts/verify-install.py "${bundle_root}"
+fi
+
 packaging/verify-systemd.sh
-echo "PASS: release archive versions, checksum, SBOM, contents, and service units are valid"
+echo "PASS: release archive versions, checksum, SBOM, contents, installer and service units are valid"

@@ -8,33 +8,26 @@ session and the XDG desktop portal to open the settings page. On Niri the
 service can list screens by connector and follow keyboard focus. Other
 desktops need a ScreenCast portal with separate cursor metadata.
 
-### From a package
-
-From a directory containing one matching desktop package, run the command
-for your distribution. Use a build for your architecture and glibc version.
-Locally built RPMs are unsigned. If your system requires a signature, use
-a package signed by a trusted builder or [install from a trusted checkout
-or archive](#from-a-checkout-or-archive) under your own account.
-
-```sh
-# Fedora
-sudo dnf install ./gcpub-*.rpm
-```
-
-```sh
-# Debian or Ubuntu
-sudo apt install ./gcpub_*.deb
-```
-
-The package installs the user service and an offline guide at
-`/usr/share/doc/gcpub/README.md`. It leaves the service stopped on first
-install. Continue with [private HTTPS](#private-browser-sharing).
-
 ### From a checkout or archive
 
-For a source checkout, install Rust with [rustup](https://rustup.rs/).
-The repository pins the toolchain. Install the build dependencies for
-your distribution.
+Use the same command in a trusted checkout or an extracted release.
+Run it as the desktop user. It needs no sudo and leaves running shares alone.
+For a first install, choose one source below.
+
+**Release archive.** Choose a build for your architecture and glibc version.
+You need the PipeWire, GBM and C++ runtime libraries. No Rust tools are
+required. Put the archive and its matching checksum in an empty directory
+and run these commands there.
+
+```sh
+sha256sum --check glacialcast-v*.tar.gz.sha256 &&
+  tar -xzf glacialcast-v*.tar.gz &&
+  cd glacialcast-v*/
+```
+
+**Source checkout.** Install Rust with [rustup](https://rustup.rs/).
+The repository pins the toolchain. The build needs the following system
+packages. Skip this step if your desktop already has them.
 
 ```sh
 # Fedora
@@ -46,39 +39,49 @@ sudo dnf install gcc clang clang-devel pkgconf-pkg-config pipewire-devel mesa-li
 sudo apt install build-essential clang libclang-dev pkg-config libpipewire-0.3-dev libgbm-dev libexpat1-dev
 ```
 
-From the checkout root, check prerequisites and build the publisher.
+**Install.** From the root of the extracted archive or checkout, run
 
 ```sh
-scripts/verify-prerequisites.sh &&
-  cargo build --locked --release -p gcpub --target-dir target &&
-  install -Dm755 target/release/gcpub "$HOME/.local/bin/gcpub"
-```
-
-For a release archive, skip the build. In a directory with one archive
-and its matching checksum, verify the download, extract it and install
-the publisher.
-
-```sh
-sha256sum --check glacialcast-v*.tar.gz.sha256 &&
-  tar -xzf glacialcast-v*.tar.gz &&
-  cd glacialcast-v*/ &&
-  install -Dm755 bin/gcpub "$HOME/.local/bin/gcpub"
-```
-
-For either manual install, point the user unit at the local binary. Keep
-`$HOME/.local/bin` on your PATH in desktop and SSH sessions. If you have
-an existing custom unit, keep your changes when updating it.
-
-```sh
+uv run scripts/install.py
 export PATH="$HOME/.local/bin:$PATH"
-unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-mkdir -p "$unit_dir"
-sed 's|/usr/local/bin/gcpub|%h/.local/bin/gcpub|' deploy/glacialcast-share.service > "$unit_dir/glacialcast-share.service"
 ```
 
-The unmodified unit also works with a system-wide manual installation at
-`/usr/local/bin/gcpub`. Avoid mixing package and manual installations.
-A user unit overrides one supplied by a package.
+With Python 3.10 or later and no uv, `python3 scripts/install.py` works
+without additional Python packages. A checkout checks prerequisites and
+builds only the publisher. The installer tests the binary on this host
+before installing it in `~/.local/bin/gcpub`. Keep that directory on
+your PATH in desktop and SSH sessions.
+
+The user unit goes in `$XDG_CONFIG_HOME/systemd/user` (default
+`~/.config/systemd/user`). The installer leaves activation to you. Continue
+with [private HTTPS](#private-browser-sharing). For an existing installation,
+follow the [upgrade instructions](release-operations.md#direct-browser-service).
+
+### From a package
+
+The RPM and DEB install the publisher and user unit for the system.
+Skip the user installer. A unit in your home directory overrides the
+packaged one, so avoid mixing installation methods.
+
+Use a build for your architecture and glibc version. Locally built RPMs
+are unsigned. If your system requires a signature, use a package from a
+trusted signer or [install under your own account](#from-a-checkout-or-archive).
+In a directory with one matching desktop package, run the command for your
+distribution.
+
+```sh
+# Fedora
+sudo dnf install ./gcpub-*.rpm
+```
+
+```sh
+# Debian or Ubuntu
+sudo apt install ./gcpub_*.deb
+```
+
+The package leaves the service stopped on first install and includes an
+offline guide at `/usr/share/doc/gcpub/README.md`. Continue with
+[private HTTPS](#private-browser-sharing).
 
 ## Private browser sharing
 
@@ -138,7 +141,6 @@ For a different backend port, override the unit's `ExecStart` to run
 For an upgrade, [wait for the current share to finish](release-operations.md#direct-browser-service).
 
 ### Approval and playback
-
 
 To let LAN invitees join automatically while VPN browsers wait for
 approval, configure the LAN subnet while idle. For the example above,

@@ -16,21 +16,30 @@ The package build writes SHA-256 checksums. Sites that require signed
 RPMs must sign the packages before distribution and regenerate the
 checksums after signing.
 
-The archive contains `gcpub`, `gcrelay`, `gcview`, configuration examples,
-operator documentation and an SPDX SBOM. The direct sharing pages are
-built into `gcpub`. The native viewer's loopback gateway is built into
-`gcview`.
+The archive contains `gcpub`, `gcrelay`, `gcview`, the user installer,
+configuration examples, operator documentation and an SPDX SBOM.
+The direct sharing pages are built into `gcpub`. The native viewer's
+loopback gateway is built into `gcview`.
 
 ## Direct browser service
 
-Install the [desktop package or manual build](internet-deployment.md#install-the-desktop-service).
+For a first install, follow the [desktop setup guide](internet-deployment.md#install-the-desktop-service).
 The desktop runs `glacialcast-share.service` behind its local HTTPS proxy.
 Viewers need only a browser. Before upgrading, check `gcpub share status`
 and let any active share finish. Restarting the service invalidates the
 current link and clears playback. Settings survive the restart.
 
-Update the binary and user unit together. After a manual upgrade, retain
-the install prefix used in `ExecStart`. From the idle desktop session, run
+For a user install, run `uv run scripts/install.py` again from the new
+checkout or extracted archive. It updates the publisher and stock user
+unit together. It leaves your settings, systemd drop-ins and running
+processes alone. If the installer reports a customized unit, save a copy
+outside the unit directory and move local changes into a drop-in with
+`systemctl --user edit glacialcast-share.service`. Move the customized
+unit aside before retrying. For RPM and DEB installs, use your package
+manager to upgrade instead.
+
+Once the current share has ended, load the new service from the desktop
+session.
 
 ```sh
 systemctl --user daemon-reload

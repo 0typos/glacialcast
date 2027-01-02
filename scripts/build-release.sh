@@ -37,6 +37,7 @@ mkdir -p \
   "${bundle_root}/deploy" \
   "${bundle_root}/docs" \
   "${bundle_root}/packaging" \
+  "${bundle_root}/scripts" \
   "${dist_dir}"
 cp -a \
   "${target_dir}/release/gcpub" \
@@ -45,6 +46,7 @@ cp -a \
   "${bundle_root}/bin/"
 cp -a deploy/. "${bundle_root}/deploy/"
 cp -a docs/. "${bundle_root}/docs/"
+cp -a scripts/install.py "${bundle_root}/scripts/"
 cp -a \
   packaging/client.toml.example \
   packaging/share.toml.example \

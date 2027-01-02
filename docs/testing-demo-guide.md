@@ -17,7 +17,15 @@ scripts/verify-quality.sh full
 The standard profile checks formatting, workspace tests, strict Clippy,
 rustdoc, dependency policy, shell syntax and lint, and that every fuzz target
 still compiles. The full profile adds the native process/protocol E2E gate and
-release archive validation. Parser changes also run:
+release archive validation.
+
+`scripts/verify-packaging.sh` runs the archived installer in a temporary
+home without Cargo or a desktop session. It checks the installed binary,
+the user service, a previous manual install, repeated installs, settings
+preservation and refusal to overwrite custom units or symlinks. It uses
+uv when available and otherwise needs Python 3.10 or later.
+
+Parser changes also run:
 
 ```sh
 GLACIALCAST_FUZZ_SECONDS=30 scripts/verify-fuzz.sh

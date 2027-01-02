@@ -3,6 +3,7 @@
 | id | position | confidence | revisions | last challenged | evidence |
 |----|----------|------------|-----------|-----------------|----------|
 | P1 | Start idle at login. Share selected screens by invitation. Auto-approve the configured LAN. Follow keyboard focus until pinned. All admitted viewers can rewind the current share within a storage budget. | firm | 5 | 2027-01-01 | [P1 eye test](#p1-eye-test) |
+| P2 | Lead with `uv run scripts/install.py` for a no-sudo user install from source or an extracted archive. Keep RPM and DEB available. | firm | 0 | 2027-01-02 | [P2 eye test](#p2-eye-test) |
 
 ## P1 eye test
 
@@ -41,3 +42,10 @@ the existing publisher delivered one position per second to the gateway.
 Two loopback trials with a separate pointer response each delivered about
 59.5 positions per second while image requests waited 850 ms. This measures
 receipt, before browser rendering.
+
+## P2 eye test
+
+Run the same command at either root. A checkout builds the publisher.
+An extracted archive uses its bundled binary without a Rust toolchain.
+Both install the browser service for the desktop user and leave running
+shares alone. Package installs continue to use the system package manager.

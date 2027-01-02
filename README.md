@@ -10,11 +10,19 @@ updates the pointer independently. Viewers open a private link in their browser.
 [passed the Linux viewer tests](docs/support-matrix.md#direct-browser-sharing).
 No extension, account or player installation is needed.
 
-**Presenters** need a Wayland session with PipeWire, a systemd user session
-and a private HTTPS address. [Install `gcpub`](docs/internet-deployment.md#install-the-desktop-service)
-from an RPM, DEB, archive or checkout and set up the
-[HTTPS proxy](docs/internet-deployment.md#private-browser-sharing).
-Run these commands as the desktop user.
+**Presenters** need Wayland, PipeWire, a systemd user session and private
+HTTPS. From a [source checkout or extracted archive](docs/internet-deployment.md#from-a-checkout-or-archive),
+install the publisher and its user service as the desktop user, without sudo.
+
+```sh
+uv run scripts/install.py
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+The archive needs no Rust toolchain. [RPM and DEB packages](docs/internet-deployment.md#from-a-package)
+include the service and skip the installer. Set up the
+[private HTTPS proxy](docs/internet-deployment.md#private-browser-sharing)
+and run these commands once in your desktop session.
 
 ```sh
 systemctl --user daemon-reload
@@ -37,7 +45,6 @@ The service starts **Idle** at login. It captures nothing until you start a shar
 Every admitted browser can rewind through the retained part of the current
 share, including time before it joined. **Stop sharing** clears the link,
 approvals and playback. Settings survive restarts.
-
 
 ### Watching and rewinding
 
@@ -102,8 +109,7 @@ The [browser test guide](docs/testing-demo-guide.md#direct-browser-sharing)
 covers the isolated Wayland desktop, Chrome and Firefox. It checks approvals,
 screen switching, pointer motion and rewind. Run it separately from
 `scripts/verify-quality.sh full`, which covers the workspace, native streaming
-and release archive.
-
+and the installer in the release archive.
 
 See [architecture](docs/architecture.md), [Internet deployment](docs/internet-deployment.md),
 [testing](docs/testing-demo-guide.md), and [compatibility](docs/compatibility.md).
