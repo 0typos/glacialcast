@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -248,7 +249,255 @@ def check_pinch_and_pan(phone, expect):
     touch.detach()
 
 
-def run_gate(home, stack, firefox):
+def measure_motion(page, duration_ms):
+    """Count changes actually drawn in the player, including during offline playback."""
+    return page.evaluate(
+        """duration => new Promise(resolve => {
+        const p=document.getElementById('pointer'), start=performance.now();
+        let last,changes=0,revision=displayed,pictures=0;
+        function frame(now){
+            if(!p.hidden && p.style.transform!==last){changes++;last=p.style.transform}
+            if(displayed!==revision){pictures++;revision=displayed}
+            if(now-start>=duration)resolve([changes*1000/(now-start),pictures]);
+            else requestAnimationFrame(frame);
+        }
+        requestAnimationFrame(frame);
+    })""",
+        duration_ms,
+    )
+
+
+def index(path):
+    """Read timestamps from a file written by this isolated fixture."""
+    with path.open("rb") as stream:
+        magic, length = struct.unpack("<4sI", stream.read(8))
+        assert magic == b"GCR1" and length <= 4 * 1024**2
+        return json.loads(stream.read(length))
+
+
+def video_gate(directory, sample, files):
+    def probe(path):
+        output = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-count_frames",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,nb_read_frames",
+                "-of",
+                "json",
+                path.resolve(),
+            ],
+            text=True,
+            timeout=30,
+        )
+        video = json.loads(output)["streams"][0]
+        assert video["codec_name"] == "h264"
+        return int(video["nb_read_frames"])
+
+    for fmt in ["mp4", "dash"]:
+        subprocess.run(
+            [BINARY, "share", "export", directory, sample / fmt, "--format", fmt],
+            check=True,
+            timeout=90,
+        )
+    frames = 0
+    for path in files:
+        count = (index(path)["duration"] * 30 + 999) // 1000
+        clip = sample / "mp4" / (path.stem + ".mp4")
+        assert probe(clip) == count, path.name
+        frames += count
+    assert probe(sample / "dash/stream.mpd") == frames
+    with tempfile.TemporaryDirectory() as scratch:
+        sparse = Path(scratch)
+        kept = [files[1], files[-1]]
+        for path in kept:
+            shutil.copy(path, sparse)
+        args = [BINARY, "share", "export", sparse]
+        refused = subprocess.run(
+            [*args, sparse / "dash", "--format", "dash"],
+            check=False,
+            capture_output=True,
+            timeout=10,
+        )
+        assert refused.returncode and b"contiguous" in refused.stderr
+        assert not (sparse / "dash").exists()
+        output = sparse / "clips"
+        subprocess.run([*args, output], check=True, timeout=45)
+        clips = sorted(output.glob("*.mp4"))
+        assert [p.stem for p in clips] == [p.stem for p in kept]
+        for clip, path in zip(clips, kept, strict=True):
+            assert probe(clip) == (index(path)["duration"] * 30 + 999) // 1000
+    print(
+        f"PASS: {len(files)} independent H.264 clips and static DASH, {frames} decoded frames, gaps preserve clip numbers"
+    )
+
+
+def recording_gate(home, cli, new_page, desktop, origin, sample, video):
+    """Use only the scripted virtual monitors for persistent and offline checks."""
+
+    def expect(page, expression):
+        wait(lambda: page.evaluate(expression), expression)
+
+    desktop.get_by_text("Idle", exact=True).wait_for()
+    assert not desktop.locator("#record").is_checked()
+    folder = Path(desktop.locator("#directory").inner_text())
+    assert folder.parent == home / "state/glacialcast-share/recordings"
+    assert desktop.locator("#folder").input_value() == str(folder)
+    sample.mkdir(mode=0o700)
+    directory = sample / "screens"
+    cli("copy", folder, directory)
+    assert not cli("copy", folder, directory).strip()
+    files = sorted(directory.glob("*.gcast"))
+    assert len(files) >= 4
+    chunks = [index(path) for path in files]
+    assert all(c["duration"] == 2000 for c in chunks[:-1])
+    assert len({c["session"] for c in chunks}) == 1
+    assert all(len(c["screens"]) == 3 for c in chunks)
+    total = sum(c["duration"] for c in chunks)
+    length = sum(path.stat().st_size for path in files)
+    assert 0 < length <= 32 * 1024**2
+    print(
+        f"Recorded {len(files)} files, {total / 1000:.3f} s, {length} bytes, {length * 8 / total:.1f} kbit/s"
+    )
+
+    # Find actual recorded focus and pointer events without relying on wall time.
+    events = [
+        (2000 * i + t, screen)
+        for i, c in enumerate(chunks)
+        for t, screen in c["focus"]
+        if screen is not None
+    ]
+    focus = next(t for t, screen in events if screen == 2)
+    pointer = next(
+        (2000 * i + p["at"], j)
+        for i, c in enumerate(chunks)
+        for j, screen in enumerate(c["screens"])
+        for p in screen["pointers"]
+        if p["position"]
+    )
+    player = sample / "GlacialCast.html"
+    cli("player", player)
+    with desktop.expect_download() as download:
+        desktop.get_by_text("Download offline player").click()
+    assert download.value.path().read_bytes() == player.read_bytes()
+    offline = new_page(viewport={"width": 390, "height": 844}, has_touch=True)
+    network = []
+    offline.on(
+        "request",
+        lambda req: network.append(req.url) if req.url.startswith("http") else None,
+    )
+    offline.goto(player.as_uri())
+    picker = offline.locator("#files")
+    picker.set_input_files(files[2])
+    offline.locator("#screen").wait_for()
+    assert offline.evaluate("state.oldest===4000 && state.screens.length===3")
+    offline.reload()
+    picker.set_input_files([files[2], files[0]])
+    offline.locator("#screen").wait_for()
+    offline.evaluate("seek(2250,true)")
+    offline.locator("#gap").wait_for()
+    assert offline.evaluate("picture.width===0")
+    offline.locator("#pause").tap()
+    offline.locator("#screen").wait_for()
+    assert offline.evaluate("state.position>=4000")
+    offline.reload()
+    picker.set_input_files(files[::-1])
+    offline.locator("#screen").wait_for()
+    offline.evaluate("at => seek(at,true)", focus)
+    expect(offline, "selected===2 && picture.height===1280 && state.paused")
+    offline.keyboard.press("2")
+    expect(offline, "selected===1 && picture.width===1280")
+    offline.keyboard.press("0")
+    expect(offline, "selected===2 && picture.height===1280")
+    offline.evaluate("at => seek(at)", pointer[0])
+    offline.locator("#pointer").wait_for()
+    assert (
+        offline.evaluate("pin===null && selected===state.focused")
+        and offline.evaluate("selected") == pointer[1]
+    )
+    measured, _ = measure_motion(offline, 2000)
+    assert measured > 39, measured
+    print(f"PASS: {measured:.1f} visible cursor changes/s during offline playback")
+    assert not network, network
+    offline.close()
+
+    # Sharing saved files uses the same invitation, approval and revocation.
+    desktop.locator("#playFolder").click()
+    desktop.get_by_text("Replay", exact=True).wait_for()
+    viewer = new_page()
+
+    def join(status):
+        viewer.goto(next(s for s in status.splitlines() if s.startswith(origin + "/#")))
+        viewer.locator("#code").wait_for()
+        assert viewer.locator("#screen").is_hidden()
+        code = viewer.locator("#code").inner_text()
+        cli("approve", code)
+        return code
+
+    code = join(cli("status"))
+    viewer.locator("#screen").wait_for()
+    viewer.evaluate("at => seek(at,true)", focus)
+    expect(viewer, "selected===2 && state.paused && picture.height===1280")
+    cli("revoke", code)
+    viewer.get_by_text("Viewing ended").wait_for()
+    assert viewer.evaluate("picture.width===0 && !replay && !key")
+    cli("stop")
+
+    incoming = home / "inbox"
+    incoming.mkdir(mode=0o700)
+    join(cli("replay", incoming, "--follow"))
+    viewer.get_by_text("Waiting for recording").wait_for()
+    second = incoming / files[1].name
+    second.write_bytes(files[1].read_bytes()[:40])
+    shutil.copy(files[2], incoming)
+    viewer.locator("#screen").wait_for()
+    assert viewer.evaluate("state.oldest===4000 && state.live")
+    shutil.copy(files[0], incoming)
+    expect(viewer, "state.oldest===0")
+    viewer.evaluate("seek(2240,true)")
+    viewer.locator("#gap").wait_for()
+    shutil.copy(files[1], second)
+    viewer.locator("#screen").wait_for()
+    assert viewer.evaluate("state.paused && state.position===2240")
+    viewer.evaluate("seek(null,true)")
+    expect(
+        viewer,
+        "state.paused && !state.live && state.position===state.now && displayed?.startsWith('3/')",
+    )
+    paused = viewer.evaluate("[state.position, displayed]")
+    shutil.copy(files[3], incoming)
+    expect(viewer, "state.now>state.position")
+    assert viewer.evaluate("[state.position, displayed]") == paused
+    assert viewer.evaluate(
+        "state.screens[selected].revision === displayed && picture.width > 0"
+    )
+    viewer.locator("#live").click()
+    expect(viewer, "state.live")
+    retired = home / "retired"
+    retired.mkdir()
+    for path in incoming.glob("*.gcast"):
+        path.rename(retired / path.name)
+    viewer.get_by_text("Waiting for recording").wait_for()
+    assert viewer.evaluate("!state && picture.width===0 && replay.cache.size===0")
+    shutil.copy(files[3], incoming)
+    viewer.locator("#screen").wait_for()
+    assert viewer.evaluate("state.oldest===6000 && state.live")
+    assert cli("stop").startswith("Idle")
+    viewer.get_by_text("Viewing ended").wait_for()
+    viewer.close()
+    assert sorted(directory.glob("*.gcast")) == files
+    print(
+        "PASS: offline replay, focus, pin, pointer, authenticated replay, gap and late delivery"
+    )
+    if video:
+        video_gate(directory, sample, files)
+
+
+def run_gate(home, stack, firefox, sample, video):
     from playwright.sync_api import sync_playwright
 
     runtime = home / "rt"
@@ -487,12 +736,16 @@ def run_gate(home, stack, firefox):
     desktop.locator("#diskSize").fill("0")
     assert not desktop.locator("#settings").evaluate("form => form.checkValidity()")
     desktop.locator("#diskSize").fill("16")
+    assert not desktop.locator("#record").is_checked()
+    assert desktop.locator("#recordingSize").input_value() == "2048"
+    desktop.locator("#recordingSize").fill("32")
     desktop.locator("#edge").fill("1920")
     desktop.locator("#quality").fill("90")
     desktop.locator("#save").click()
     desktop.get_by_text("Settings saved.").wait_for()
     saved = cli("status")
     assert "Temporary disk  |  16 MiB max" in saved
+    assert "Saved recordings   32 MiB max" in saved
     assert "1920 px max edge  |  JPEG quality 90" in saved
 
     # A second controller starting the saved share must replace a stale draft.
@@ -500,12 +753,19 @@ def run_gate(home, stack, firefox):
     other.goto(f"http://127.0.0.1:{admin['port']}/#{admin['secret']}")
     other.locator("#diskOptions").wait_for()
     other.locator("#ram").check()
+    desktop.locator("#record").check()
+    assert desktop.locator("#toggleText").inner_text() == "Start and record"
     desktop.locator("#toggle").click()
     desktop.locator("#copy").wait_for()
+    assert desktop.locator("#state").inner_text() == "Recording"
     other.locator("#copy").wait_for()
     assert other.locator("#disk").is_checked()
+    assert other.locator("#record").is_checked()
     assert other.locator("#diskSize").input_value() == "16"
     other.close()
+    outgoing = home / "outgoing"
+    folder = Path(desktop.locator("#directory").inner_text())
+    copier = spawn(BINARY, "share", "copy", folder, outgoing, "--follow")
     assert desktop.locator("#diskSize").is_disabled()
     assert desktop.locator("#disk").evaluate("r => getComputedStyle(r).opacity === '0'")
     assert desktop.locator("#medium").inner_text() == "Disk"
@@ -678,21 +938,18 @@ def run_gate(home, stack, firefox):
     moving = phone.evaluate("state.screens.find(s=>s.pointer).name")
     phone.get_by_role("button", name=moving).click()
     phone.locator("#pointer").wait_for()
+    # Keep the moving cursor visible in Follow mode and in video exports.
+    workspace = next(w["id"] for w in workspaces if w["output"] == moving)
+    ipc.sendall(
+        json.dumps({"WorkspaceActivated": {"id": workspace, "focused": True}}).encode()
+        + b"\n"
+    )
+    expect("state.focused === selected")
     expect("displayed === state.screens[selected].revision")
 
     # Supply damage at 20 Hz. Only the selected screen's decoded pictures count.
     (home / "animate").touch()
-    measured, pictures = phone.evaluate("""()=>new Promise(resolve=>{
-        const p=document.getElementById('pointer'),start=performance.now();
-        let last,changes=0,revision=displayed,pictures=0;
-        function frame(now){
-            if(!p.hidden && p.style.transform!==last){changes++;last=p.style.transform}
-            if(displayed!==revision){pictures++;revision=displayed}
-            if(now-start>=3000)resolve([changes*1000/(now-start),pictures]);
-            else requestAnimationFrame(frame);
-        }
-        requestAnimationFrame(frame);
-    })""")
+    measured, pictures = measure_motion(phone, 3000)
     assert measured > 39, measured
     # The measurement window can start or end mid-decode.
     assert 2 <= pictures <= 4, pictures
@@ -708,6 +965,13 @@ def run_gate(home, stack, firefox):
     cli("revoke", code)
     phone.get_by_text("Viewing ended").wait_for()
     assert phone.evaluate("picture.width===0")
+    wait(
+        lambda: len(list(outgoing.glob("*.gcast"))) >= 4,
+        "four closed files copied during live capture",
+    )
+    terminate(copier)
+    for path in outgoing.glob("*.gcast"):
+        assert path.read_bytes() == (folder / path.name).read_bytes()
     assert cli("stop").startswith("Idle")
     desktop.locator("#stats").wait_for(state="hidden")
     wait(lambda: not playback_files(), "stopping closed the temporary playback file")
@@ -716,11 +980,25 @@ def run_gate(home, stack, firefox):
         f"{pictures} pictures in 3 s at 1 picture/s"
     )
 
+    recording_gate(
+        home, cli, new_page, desktop, origin, sample or home / "sample", video
+    )
+
+    # A graceful service shutdown must drain the partial file. The copy
+    # command validates it with no desktop service running.
+    desktop.close()
+    recordings = home / "state/glacialcast-share/recordings"
+    assert set(recordings.glob("*/")) == {folder}
+    assert "Recording   " in cli("start", "--record")
+    terminate(service)
+    assert service.returncode == 0 and not control.exists()
+    (interrupted,) = set(recordings.glob("*/")) - {folder}
+    cli("copy", interrupted, home / "shutdown")
+    assert (home / "shutdown/0000000001.gcast").is_file()
+    print("PASS: service shutdown finished the active recording")
+
     # Exercise the portal FD path with the real broker. Only the chooser is
     # scripted. Reuse the saved origin and restart idle on the same backend.
-    desktop.close()
-    terminate(service)
-    assert not control.exists()
     del env["NIRI_SOCKET"]
     portals = home / "portals"
     portals.mkdir()
@@ -742,6 +1020,7 @@ def run_gate(home, stack, firefox):
     wait(control.exists, "restarted service")
     restarted = cli("status")
     assert restarted.startswith("Idle") and "Temporary disk  |  16 MiB max" in restarted
+    assert "Saved recordings   32 MiB max" in restarted
     assert "Memory only" in cli(
         "set", "--portal", "--playback-disk-mib", "0", "--max-edge", "960"
     )
@@ -762,6 +1041,7 @@ def run_gate(home, stack, firefox):
     phone.get_by_text("Viewing ended").wait_for()
     assert phone.evaluate("picture.width===0")
     assert cli("status").startswith("Idle")
+    assert set(recordings.glob("*/")) == {folder, interrupted}
     phone.get_by_role("button", name="Reconnect").click()
     phone.get_by_text("Unable to join").wait_for()
     assert not errors, errors
@@ -778,13 +1058,27 @@ if __name__ == "__main__":
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument(
+            "--sample",
+            type=Path,
+            help="keep the virtual recording and player in a new directory",
+        )
+        parser.add_argument(
+            "--video",
+            action="store_true",
+            help="check optional H.264 MP4 and DASH with FFmpeg and ffprobe",
+        )
+        parser.add_argument(
             "--firefox",
             action="store_true",
             help="run in Playwright Firefox without the Chrome-only pinch and pan test",
         )
         args = parser.parse_args()
+        if args.sample is not None:
+            args.sample = args.sample.absolute()
+            if args.sample.exists():
+                parser.error("--sample needs a new directory")
         with (
             tempfile.TemporaryDirectory() as directory,
             contextlib.ExitStack() as stack,
         ):
-            run_gate(Path(directory), stack, args.firefox)
+            run_gate(Path(directory), stack, args.firefox, args.sample, args.video)

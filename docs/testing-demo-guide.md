@@ -80,12 +80,14 @@ second it requires 2–4 pictures and more than 39 distinct cursor positions
 per second. Pausing a static picture must avoid
 a duplicate request. The pointer hotspot must stay aligned after zooming.
 Revocation must clear the picture and Stop must close the unnamed file.
+Both browsers also run the recording checks below.
 
 After an idle restart the gate checks that the disk setting persisted,
 switches to memory only and uses the XDG desktop portal with a test chooser
 to grant two real PipeWire streams in one session. Both orientations must
 respect the configured longest edge. Removing the sources must end viewing
-and reject the old invitation.
+and reject the old invitation. This ordinary start must leave the set of
+saved recordings unchanged.
 The host's own Niri, screen lock, GPU readback, mobile browser and network
 policy still need separate checks.
 
@@ -94,7 +96,39 @@ and a harmless desktop. Check all selected screens from an invited LAN phone,
 then confirm that a VPN browser waits without receiving names or pixels.
 Disconnect a LAN viewer and confirm reopening the link now requires approval
 for its address. Stop, confirm the old link fails, and restart the service.
-It should retain settings, start idle and have no pending requests or history.
+It should retain settings and saved files, start idle and have no pending
+requests or temporary playback.
+
+### Recording and video checks
+
+The gate opts in to recording the three virtual screens with a separate
+32 MiB limit. It copies finished files during capture, downloads the
+standalone player and checks it against the CLI output. The browser opens
+one file alone, then files out of order, without making HTTP requests. It
+checks focus changes, pinning and recovery across a gap. During two seconds
+of offline motion, the cursor must show over 39 distinct positions per
+second while following the focused screen.
+
+An approved viewer then plays a folder through the service. Revocation
+must clear the picture. Following an empty folder must wait for a complete
+file. A truncated file stays hidden until a finished copy fills the gap
+under the paused playhead. Removing all files must clear the picture and
+adding a new file must resume playback. A separate CLI recording must
+finish even when the service receives SIGTERM.
+
+To keep a [playable sample](recordings.md#open-files-offline), choose a
+new directory. Add `--video` to export and decode every numbered MP4
+and the full DASH presentation. This requires FFmpeg with libx264 or
+libopenh264 and ffprobe. The decoded frame counts must match the recorded
+intervals at 30 fps.
+
+```sh
+uv run --script scripts/verify-share.py --sample "$HOME/GlacialCast-example" --video
+```
+
+Open `GlacialCast.html` and select the files under `screens`. The video
+outputs are under `mp4` and `dash`. The reported bit rate describes only
+the scripted desktop. Check the actual link with representative content.
 
 ## Native interactive demo
 

@@ -75,6 +75,7 @@ function renderForm(status) {
   el('fps').value = settings.fps;
   el('edge').value = settings.max_edge;
   el('quality').value = settings.jpeg_quality;
+  el('recordingSize').value = settings.recording_disk_mib;
   const disk = settings.playback_disk_mib;
   el(disk ? 'disk' : 'ram').checked = true;
   unit = disk % 1024 ? 1 : 1024;
@@ -135,10 +136,34 @@ function renderViewers(viewers) {
   }
 }
 
+function renderRecording(data, locked) {
+  const saved = data.recording, replay = data.replay;
+  el('saved').hidden = !saved && !replay;
+  el('replay').hidden = locked;
+  el('playFolder').disabled = locked;
+  if (locked || current?.link || current?.starting) {
+    el('record').checked = Boolean(locked && saved && !saved.finished && !saved.error);
+  }
+  const path = data.replay_directory || saved?.directory || '';
+  if (el('directory').textContent !== path) {
+    if (path && (!el('folder').value || el('folder').value === el('directory').textContent)) el('folder').value = path;
+    el('directory').textContent = path;
+  }
+  const count = replay?.files ?? saved?.files ?? 0;
+  const mode = replay ? (replay.follow ? 'Following' : 'Playing') :
+    saved?.error || saved?.finished ? 'Saved' : 'Recording';
+  el('fileCount').textContent = mode + ' · ' + count + (count === 1 ? ' file' : ' files') +
+    (saved ? ' · ' + size(saved.bytes) : '');
+  el('recordError').textContent = saved?.error ? 'Recording stopped. ' + saved.error : '';
+  el('fileHint').textContent = locked ? 'Open saved files locally without a connection.' :
+    'Share a folder with the same access rules, or open files offline.';
+}
+
 function render(data) {
-  current = data;
   const live = Boolean(data.link);
   const locked = live || data.starting;
+  renderRecording(data, locked);
+  current = data;
   const form = JSON.stringify([data.settings, data.available]);
   if (dirty ? locked : form !== formSignature) {
     renderForm(data);
@@ -150,7 +175,9 @@ function render(data) {
     renderViewers(data.viewers);
     rosterSignature = roster;
   }
-  el('state').textContent = live ? 'Live' : data.starting ? 'Starting…' : 'Idle';
+  const recording = live && data.recording && !data.recording.finished && !data.recording.error;
+  el('state').textContent = data.replay ? 'Replay' : recording ? 'Recording' :
+    live ? 'Live' : data.starting ? 'Starting…' : 'Idle';
   el('state').classList.toggle('live', live);
   renderUsage(data);
   for (const box of el('outputs').querySelectorAll('input')) {
@@ -161,9 +188,9 @@ function render(data) {
   el('save').hidden = locked;
   el('toggle').disabled = false;
   el('toggle').className = locked ? 'stop' : 'primary';
-  el('toggleText').textContent = locked ? 'Stop sharing' : 'Start sharing';
+  el('toggleText').textContent = locked ? 'Stop sharing' : el('record').checked ? 'Start and record' : 'Start sharing';
   el('toggle').querySelector('path').setAttribute('d', locked ? 'M6 6h12v12H6z' : 'm8 5 11 7-11 7z');
-  el('empty').textContent = data.starting ? 'Waiting for the first picture from each screen…' : 'Start sharing to create a private viewer link.';
+  el('empty').textContent = data.starting ? 'Preparing the share…' : 'Start sharing to create a private viewer link.';
   el('empty').hidden = live;
   el('invitation').hidden = !live;
   el('address').textContent = data.settings.origin.replace('https://', '') + '/#…';
@@ -180,6 +207,7 @@ function settings() {
     origin:el('origin').value.trim(), fps:el('fps').valueAsNumber,
     max_edge:el('edge').valueAsNumber, jpeg_quality:el('quality').valueAsNumber,
     playback_disk_mib:el('disk').checked ? el('diskSize').valueAsNumber * unit : 0,
+    recording_disk_mib:el('recordingSize').valueAsNumber,
     outputs, portal:!current.available, auto_approve:el('lan').value.trim() || 'off',
   };
 }
@@ -189,7 +217,8 @@ async function run(command, args) {
   busy = true;
   el('notice').textContent = el('error').textContent = '';
   try {
-    if (command === 'set' || command === 'start') {
+    const opening = command === 'start' || command === 'replay';
+    if (command === 'set' || command === 'start' || (command === 'replay' && dirty)) {
       if (!el('settings').reportValidity()) return;
       const config = settings();
       el('toggle').disabled = el('save').disabled = true;
@@ -201,13 +230,13 @@ async function run(command, args) {
         el('notice').textContent = 'Settings saved.';
         return;
       }
-      render({...saved, starting:true});
     }
+    if (opening) render({...current, starting:true});
     const result = await request(command, args);
     if (id === revision) render(result);
   } catch (error) {
     if (id === revision) {
-      if (current) render(current);
+      if (current) render({...current, starting:false});
       el('error').textContent = error.message;
     }
   } finally {
@@ -228,14 +257,22 @@ async function refresh() {
   setTimeout(refresh, current?.link ? 1000 : 3000);
 }
 
-el('settings').oninput = () => {
+el('settings').oninput = event => {
+  if (event.target === el('record')) {
+    el('toggleText').textContent = event.target.checked ? 'Start and record' : 'Start sharing';
+    return;
+  }
   dirty = true;
   storageOptions();
   el('save').disabled = false;
   el('notice').textContent = el('error').textContent = '';
 };
 el('settings').onsubmit = event => { event.preventDefault(); run('set'); };
-el('toggle').onclick = () => run(current.link || current.starting ? 'stop' : 'start');
+el('toggle').onclick = () => current.link || current.starting ? run('stop') : run('start', {record:el('record').checked});
+el('replay').onsubmit = event => {
+  event.preventDefault();
+  run('replay', {directory:el('folder').value, follow:el('followFiles').checked});
+};
 el('copy').onclick = async () => {
   try {
     await navigator.clipboard.writeText(current.link);

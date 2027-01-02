@@ -44,7 +44,8 @@ The service starts **Idle** at login. It captures nothing until you start a shar
 
 Every admitted browser can rewind through the retained part of the current
 share, including time before it joined. **Stop sharing** clears the link,
-approvals and playback. Settings survive restarts.
+approvals and temporary playback. Settings and explicitly saved recordings
+survive restarts.
 
 ### Watching and rewinding
 
@@ -84,7 +85,7 @@ one in their browser. Use their code in place of `438152`.
 | Approve a request | `gcpub share approve 438152` |
 | Decline a request | `gcpub share deny 438152` |
 | Disconnect one viewer | `gcpub share revoke 438152` |
-| End the share and clear playback | `gcpub share stop` |
+| End the share and clear temporary playback | `gcpub share stop` |
 
 To admit invitees on a trusted LAN automatically, set your actual subnet
 while idle, for example `gcpub share set --auto-approve 192.168.1.0/24`.
@@ -95,6 +96,26 @@ lists the defaults and storage path.
 `gcpub share set --playback-disk-mib 2048` allows up to 2 GiB
 on disk. Set it to `0` for memory only. Adjust the picture size and detail
 with `gcpub share set --max-edge 1920 --jpeg-quality 85`.
+
+### Save and transfer a share
+
+Check **Record this share** before starting, or run `gcpub share start --record`.
+The local page and `gcpub share status` show the recording folder. Each
+numbered `.gcast` file plays on its own and contains up to two seconds of
+all shared screens, pointer motion and focus. These files are **unencrypted**.
+The oldest files rotate at 2 GiB across saved shares by default. Change
+that budget with `gcpub share set --recording-disk-mib 4096` while idle.
+
+* **Offline** — choose **Download offline player** in the local page. Open
+  it in Chrome or Firefox and select one or more files from the same folder.
+* **Live from another host** — deliver completed files into a dedicated
+  folder and run `gcpub share replay /path/to/inbox --follow` there. Send
+  viewers the new private invitation.
+* **Video players** — export standalone MP4 clips or a static MPEG-DASH
+  presentation with FFmpeg.
+
+See [recordings and one-way delivery](docs/recordings.md) for the commands,
+storage behavior and bandwidth trade-offs.
 
 ## Native encrypted streaming
 

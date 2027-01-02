@@ -158,6 +158,17 @@ If opening fails, the service stays idle. A write failure ends sharing.
 Use `gcpub share status` to check usage and retained time. See the
 [storage precautions](../SECURITY.md#direct-browser-sharing).
 
+### Recorded files and a second host
+
+Use [recordings and one-way delivery](recordings.md) to save a share or
+watch incoming files. The publisher writes into its existing private state
+directory. Configure a separate HTTPS origin and approval policy for a
+second host. Proxy its viewer listener, including `POST /chunk/{number}`,
+with the same restrictions as the live service. Keep the local control
+port and filesystem private. Give the transfer process a dedicated
+folder visible to the receiving service. The stock unit uses a private
+`/tmp`. Its replay reader needs only read access to the recordings.
+
 ## Native relay
 
 Expose the two native TCP listeners directly or through a TCP load balancer:

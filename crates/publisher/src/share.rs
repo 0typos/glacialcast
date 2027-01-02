@@ -9,7 +9,7 @@ use axum::{
 };
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use clap::{Parser, Subcommand};
-use glacialcast_protocol::private_state::read_private;
+use glacialcast_protocol::private_state::{create_private, read_private};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ mod access;
 mod archive;
 mod capture;
 mod history;
+mod recording;
 mod service;
 mod viewer;
 
@@ -47,6 +48,34 @@ enum Command {
     /// Open the private configuration and approval page on this desktop.
     Ui,
 
+    /// Save a standalone HTML player for opening .gcast files without a service.
+    Player {
+        /// New HTML file, for example GlacialCast.html.
+        output: PathBuf,
+    },
+
+    /// Copy complete recording files to a local transfer folder, without overwriting.
+    Copy {
+        /// One recording folder from the publisher.
+        directory: PathBuf,
+        /// A dedicated outgoing directory for this recording.
+        destination: PathBuf,
+        /// Keep copying newly closed files until interrupted. Prefer newest first.
+        #[arg(long)]
+        follow: bool,
+    },
+
+    /// Render the focused screen and pointer to H.264 using local FFmpeg.
+    Export {
+        /// A folder of complete recording files.
+        directory: PathBuf,
+        /// New private directory to create for the exported video.
+        destination: PathBuf,
+        /// Standalone clips or one static MPEG-DASH presentation.
+        #[arg(long, value_enum, default_value_t = recording::Format::Mp4)]
+        format: recording::Format,
+    },
+
     #[command(flatten)]
     Control(Action),
 }
@@ -62,7 +91,23 @@ enum Action {
     Set(Update),
 
     /// Start capture with a new invitation and print the link.
-    Start,
+    Start {
+        /// Save private two-second recording files for this share, including after Stop.
+        #[arg(long)]
+        #[serde(default)]
+        record: bool,
+    },
+
+    /// Invite browsers to a recording folder without opening the desktop.
+    Replay {
+        /// One folder of numbered .gcast files, readable by the service.
+        directory: PathBuf,
+
+        /// Watch incoming files and start a few seconds behind the latest.
+        #[arg(long)]
+        #[serde(default)]
+        follow: bool,
+    },
 
     /// Allow the browser showing this request code.
     Approve { code: u32 },
@@ -112,6 +157,11 @@ struct Update {
     #[arg(long, value_name = "MIB")]
     playback_disk_mib: Option<u32>,
 
+    /// Combined limit for all saved recordings in MiB (default 2048). Oldest files rotate first.
+    #[arg(long, value_name = "MIB")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recording_disk_mib: Option<u32>,
+
     /// Invitees on this private IPv4 subnet join automatically, or 'off'.
     #[arg(long, value_name = "CIDR|off")]
     auto_approve: Option<String>,
@@ -122,6 +172,10 @@ struct Update {
 struct Control {
     port: u16,
     secret: String,
+    // A pre-recording service may treat Start's extra fields as an ordinary
+    // Start. Refuse before issuing a request that could open an unsaved share.
+    #[serde(default)]
+    recordings: bool,
 }
 
 impl Control {
@@ -160,6 +214,19 @@ impl Control {
     /// Only ever send the admin credential to the loopback port in our
     /// private runtime file. There is no proxy or redirect handling here.
     async fn call(&self, action: &Action) -> Result<String> {
+        ensure!(
+            self.recordings
+                || !matches!(
+                    action,
+                    Action::Start { record: true }
+                        | Action::Replay { .. }
+                        | Action::Set(Update {
+                            recording_disk_mib: Some(_),
+                            ..
+                        })
+                ),
+            "the running service predates recordings. Restart glacialcast-share.service after the current share ends"
+        );
         let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))
             .await
             .context("cannot reach glacialcast-share.service")?;
@@ -188,6 +255,37 @@ fn secret() -> String {
 
 pub(super) fn run() -> Result<()> {
     let args = Args::parse_from(env::args_os().skip(1));
+    if let Command::Copy {
+        directory,
+        destination,
+        follow,
+    } = args.command
+    {
+        return recording::copy(
+            &std::path::absolute(directory)?,
+            &std::path::absolute(destination)?,
+            follow,
+        );
+    }
+    if let Command::Export {
+        directory,
+        destination,
+        format,
+    } = args.command
+    {
+        return recording::export(
+            &std::path::absolute(directory)?,
+            &std::path::absolute(destination)?,
+            format,
+        );
+    }
+    if let Command::Player { output } = args.command {
+        let path = std::path::absolute(output)?;
+        create_private(&path, recording::player().as_bytes())
+            .context("saving the offline player")?;
+        println!("{}", path.display());
+        return Ok(());
+    }
     if let Command::Serve { port } = args.command {
         tracing_subscriber::fmt()
             .with_env_filter(
@@ -213,11 +311,17 @@ pub(super) fn run() -> Result<()> {
         .block_on(async {
             match args.command {
                 Command::Ui => timeout(Duration::from_secs(60), control.open()).await??,
-                Command::Control(action) => {
+                Command::Control(mut action) => {
+                    if let Action::Replay { directory, .. } = &mut action {
+                        *directory = std::path::absolute(&*directory)?;
+                    }
                     let reply = timeout(Duration::from_secs(150), control.call(&action)).await??;
                     println!("{reply}");
                 }
-                Command::Serve { .. } => unreachable!(),
+                Command::Serve { .. }
+                | Command::Player { .. }
+                | Command::Export { .. }
+                | Command::Copy { .. } => unreachable!(),
             }
             Ok(())
         })

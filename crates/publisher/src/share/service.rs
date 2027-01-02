@@ -33,7 +33,7 @@ use serde::Serialize;
 use tokio::{
     net::TcpListener,
     sync::{oneshot, watch},
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 
@@ -42,6 +42,7 @@ use super::{
     access::{Admission, Audience, Browser, Settings, matches_secret},
     capture::{self, Capture, Feed},
     history::Playback,
+    recording::{Progress, Replay, Report, Window},
     secret, viewer,
 };
 
@@ -58,14 +59,77 @@ pub(super) struct Desktop {
     pub share: Option<Share>,
     pub next_code: u32,
     error: Option<String>,
+    recording: Option<Progress>,
+}
+
+impl Desktop {
+    /// Retire the invitation before waiting for a final disk write.
+    fn close_share(&mut self) -> Option<JoinHandle<()>> {
+        let share = self.share.take()?;
+        let feed = share.feed()?;
+        let mut history = feed.history.lock().expect("history lock");
+        history
+            .recorder
+            .take()
+            .map(|recorder| recorder.finish(Instant::now()))
+    }
 }
 
 /// Dropping this owner cancels even an in-progress desktop portal request.
 pub(super) struct Share {
     pub invitation: String,
     pub audience: Audience,
-    pub scene: Option<Feed>,
+    pub source: Source,
     tasks: JoinSet<()>,
+}
+
+pub(super) enum Source {
+    Starting,
+    Desktop(Feed),
+    Recording(Arc<Replay>),
+}
+
+impl Share {
+    pub fn feed(&self) -> Option<&Feed> {
+        match &self.source {
+            Source::Desktop(feed) => Some(feed),
+            _ => None,
+        }
+    }
+}
+
+/// Capture owns its producer tasks. A folder has only a read-only scanner.
+enum Session {
+    Desktop(Capture),
+    Recording(Arc<Replay>),
+}
+
+impl Session {
+    async fn open(action: Action, settings: &Settings, state_dir: PathBuf) -> Result<Self> {
+        match action {
+            Action::Start { record } => Capture::open(settings, state_dir, record)
+                .await
+                .map(Self::Desktop),
+            Action::Replay { directory, follow } => {
+                let files =
+                    tokio::task::spawn_blocking(move || Replay::open(&directory, follow)).await??;
+                Ok(Self::Recording(Arc::new(files)))
+            }
+            _ => unreachable!("only start and replay open a share"),
+        }
+    }
+
+    async fn run(self) -> Result<()> {
+        match self {
+            Self::Desktop(capture) => capture.until_lost().await,
+            Self::Recording(files) if files.follow => loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let files = files.clone();
+                tokio::task::spawn_blocking(move || files.refresh()).await??;
+            },
+            Self::Recording(_) => std::future::pending().await,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -78,6 +142,9 @@ struct Status {
     focused: Option<String>,
     viewers: Vec<Browser>,
     playback: Option<Playback>,
+    recording: Option<Report>,
+    replay: Option<Window>,
+    replay_directory: Option<PathBuf>,
     error: Option<String>,
 }
 
@@ -85,6 +152,8 @@ impl Status {
     fn text(&self) -> String {
         let mut text = if self.starting {
             "Starting"
+        } else if self.replay.is_some() {
+            "Replay"
         } else if self.link.is_some() {
             "Live"
         } else {
@@ -92,6 +161,19 @@ impl Status {
         }
         .to_owned();
         let origin = &self.settings.origin;
+        if let (Some(window), Some(directory)) = (&self.replay, &self.replay_directory) {
+            let mode = if window.follow {
+                "Following"
+            } else {
+                "Playing"
+            };
+            let _ = write!(
+                text,
+                "  |  {mode} {}  |  {} files",
+                directory.display(),
+                window.files
+            );
+        }
         let _ = write!(
             text,
             "  |  127.0.0.1:{}  |  {} fps  |  {origin}",
@@ -119,6 +201,30 @@ impl Status {
                 usage.disk_bytes,
                 usage.memory_bytes
             );
+        }
+        let _ = write!(
+            text,
+            "\nSaved recordings   {} MiB max",
+            self.settings.recording_disk_mib
+        );
+        if let Some(recording) = &self.recording {
+            let state = if recording.error.is_some() {
+                "Recording failed"
+            } else if recording.finished {
+                "Saved"
+            } else {
+                "Recording"
+            };
+            let _ = write!(
+                text,
+                "\n{state}   {}  |  {} files  |  {} bytes",
+                recording.directory.display(),
+                recording.files,
+                recording.bytes
+            );
+            if let Some(error) = &recording.error {
+                let _ = write!(text, "\n{error}");
+            }
         }
         let auto: String = self
             .settings
@@ -160,7 +266,7 @@ impl Status {
 impl Service {
     /// Mark the desktop busy before asking the compositor. The Stop command
     /// remains usable while a portal chooser or the first picture is pending.
-    async fn start(self: &Arc<Self>) -> Result<()> {
+    async fn start(self: &Arc<Self>, action: Action) -> Result<()> {
         let (send, ready) = oneshot::channel();
         {
             let mut desk = self.desk.lock().expect("desktop lock");
@@ -174,7 +280,7 @@ impl Service {
             let mut share = Share {
                 invitation: invitation.clone(),
                 audience: Audience::default(),
-                scene: None,
+                source: Source::Starting,
                 tasks: JoinSet::new(),
             };
             let state_dir = self
@@ -186,16 +292,16 @@ impl Service {
             share.tasks.spawn(async move {
                 let result = timeout(
                     Duration::from_secs(120),
-                    Capture::open(&settings, state_dir),
+                    Session::open(action, &settings, state_dir),
                 )
                 .await
-                .context("screen selection timed out")
+                .context("opening the share timed out")
                 .and_then(|r| r);
                 let Some(service) = service.upgrade() else {
                     return;
                 };
                 let failure = match result {
-                    Ok(capture) => {
+                    Ok(session) => {
                         {
                             let mut desk = service.desk.lock().expect("desktop lock");
                             let Some(live) =
@@ -203,13 +309,22 @@ impl Service {
                             else {
                                 return;
                             };
-                            live.scene = Some(capture.feed.clone());
+                            match &session {
+                                Session::Desktop(capture) => {
+                                    live.source = Source::Desktop(capture.feed.clone());
+                                    desk.recording = capture.recording.clone();
+                                }
+                                Session::Recording(files) => {
+                                    live.source = Source::Recording(files.clone());
+                                    desk.recording = None;
+                                }
+                            }
                         }
                         let _ = send.send(Ok(()));
-                        capture
-                            .until_lost()
+                        session
+                            .run()
                             .await
-                            .expect_err("capture runs until a source is lost")
+                            .expect_err("sharing runs until a source is lost")
                     }
                     Err(error) => {
                         let _ = send.send(Err(anyhow::anyhow!("{error:#}")));
@@ -222,7 +337,7 @@ impl Service {
                     .as_ref()
                     .is_some_and(|s| s.invitation == invitation)
                 {
-                    desk.share = None;
+                    desk.close_share();
                     desk.error = Some(format!("{failure:#}"));
                     service.changed.send_replace(());
                 }
@@ -235,7 +350,7 @@ impl Service {
 
     async fn command(self: &Arc<Self>, action: Action) -> Result<Status> {
         match action {
-            Action::Start => self.start().await?,
+            Action::Start { .. } | Action::Replay { .. } => self.start(action).await?,
             Action::Set(update) => {
                 let outputs = capture::available().await?;
                 let mut desk = self.desk.lock().expect("desktop lock");
@@ -253,10 +368,16 @@ impl Service {
                 desk.error = None;
             }
             Action::Stop => {
-                let mut desk = self.desk.lock().expect("desktop lock");
-                desk.share = None;
-                desk.error = None;
-                self.changed.send_replace(());
+                let flush = {
+                    let mut desk = self.desk.lock().expect("desktop lock");
+                    desk.error = None;
+                    let flush = desk.close_share();
+                    self.changed.send_replace(());
+                    flush
+                };
+                if let Some(flush) = flush {
+                    flush.await?;
+                }
             }
             Action::Status => (),
             decision => {
@@ -279,8 +400,13 @@ impl Service {
         let desk = self.desk.lock().expect("desktop lock");
         let share = desk.share.as_ref();
         let scene = share
-            .and_then(|s| s.scene.as_ref())
+            .and_then(Share::feed)
             .map(|s| s.history.lock().expect("history lock"));
+        let replay = match share.map(|s| &s.source) {
+            Some(Source::Recording(files)) => Some(files),
+            _ => None,
+        };
+        let starting = share.is_some_and(|s| matches!(s.source, Source::Starting));
         let now = Instant::now();
         let available = if share.is_some() && !desk.settings.outputs.is_empty() {
             Some(desk.settings.outputs.clone())
@@ -291,9 +417,11 @@ impl Service {
             settings: desk.settings.clone(),
             port: self.port,
             available,
-            starting: share.is_some() && scene.is_none(),
+            starting,
+            replay: replay.map(|files| files.window()),
+            replay_directory: replay.map(|files| files.path.clone()),
             link: share
-                .filter(|_| scene.is_some())
+                .filter(|_| !starting)
                 .map(|s| format!("{}/#{}", desk.settings.origin, s.invitation)),
             focused: scene.as_ref().and_then(|s| {
                 s.latest()
@@ -301,6 +429,10 @@ impl Service {
                     .map(|i| s.latest().screens[i].name.clone())
             }),
             playback: scene.as_ref().map(|s| s.playback(now)),
+            recording: desk
+                .recording
+                .as_ref()
+                .map(|r| r.lock().expect("recording status").clone()),
             viewers: share
                 .into_iter()
                 .flat_map(|s| &s.audience.browsers)
@@ -455,6 +587,7 @@ pub(super) async fn serve(port: u16) -> Result<()> {
         control: Control {
             port: admin.local_addr()?.port(),
             secret: secret(),
+            recordings: true,
         },
         port: viewers.local_addr()?.port(),
         path,
@@ -462,18 +595,41 @@ pub(super) async fn serve(port: u16) -> Result<()> {
             settings,
             share: None,
             error: None,
+            recording: None,
             next_code: 100_000 + (uuid::Uuid::new_v4().as_u128() % 400_000) as u32,
         }),
         changed: watch::Sender::new(()),
     });
     let local = site(include_str!("admin.html"), include_str!("admin.js"))
+        .route(
+            "/player.html",
+            get(|| async {
+                (
+                    [(
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=GlacialCast.html",
+                    )],
+                    Html(super::recording::player()),
+                )
+            }),
+        )
         .route("/control", post(control))
         .layer(DefaultBodyLimit::max(CONTROL_LIMIT))
         .layer(middleware::from_fn(protect))
         .with_state(service.clone());
     let public = site(include_str!("viewer.html"), include_str!("viewer.js"))
+        .route(
+            "/recording.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("recording.js"),
+                )
+            }),
+        )
         .route("/watch", post(viewer::watch))
         .route("/frame/{index}/{revision}", post(viewer::picture))
+        .route("/chunk/{number}", post(viewer::chunk))
         .route("/seek", post(viewer::seek))
         .layer(DefaultBodyLimit::max(512))
         .layer(middleware::from_fn(protect))
@@ -494,7 +650,10 @@ pub(super) async fn serve(port: u16) -> Result<()> {
         _ = term.recv() => Ok(()),
         r = tokio::signal::ctrl_c() => r,
     };
-    service.desk.lock().expect("desktop lock").share = None;
+    let flush = service.desk.lock().expect("desktop lock").close_share();
+    if let Some(flush) = flush {
+        flush.await?;
+    }
     fs::remove_file(control_path)?;
     if let Err(error) = result {
         bail!("sharing service failed: {error}")
@@ -528,6 +687,7 @@ mod tests {
             control: Control {
                 port: 8880,
                 secret: "desktop".into(),
+                recordings: true,
             },
             port: 8897,
             path: PathBuf::new(),
@@ -535,12 +695,13 @@ mod tests {
                 settings,
                 share: Some(Share {
                     invitation: "invite".into(),
-                    scene: Some(scene),
+                    source: Source::Desktop(scene),
                     tasks: JoinSet::new(),
                     audience: Audience::default(),
                 }),
                 next_code: 123456,
                 error: None,
+                recording: None,
             }),
             changed: watch::Sender::new(()),
         })
@@ -554,6 +715,79 @@ mod tests {
         headers.insert("x-forwarded-for", ip.parse().unwrap());
         headers.insert("authorization", format!("Bearer {key}").parse().unwrap());
         headers
+    }
+
+    #[tokio::test]
+    async fn recording_requests_require_a_service_that_supports_them() {
+        let legacy: Control = serde_json::from_str(r#"{"port":0,"secret":"desktop"}"#).unwrap();
+        let error = legacy
+            .call(&Action::Start { record: true })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("predates recordings"));
+    }
+
+    #[tokio::test]
+    async fn folder_requires_current_approval_and_limits_responses_until_dropped() {
+        use crate::share::recording::tests::{Scratch, file};
+        let dir = Scratch::new();
+        let bytes = file(uuid::Uuid::new_v4(), 1);
+        fs::write(dir.0.join("0000000001.gcast"), &bytes).unwrap();
+        let service = service();
+        let replay = Arc::new(Replay::open(&dir.0, false).unwrap());
+        service.desk.lock().unwrap().share.as_mut().unwrap().source = Source::Recording(replay);
+        let state = || State(service.clone());
+        let chunk = |ip: &str, key: &str| viewer::chunk(state(), Path(1), headers(ip, key));
+        let open = viewer::watch(state(), headers(VPN, "invite"))
+            .await
+            .unwrap();
+        let mut stream = open.into_body().into_data_stream();
+        let pending: Value =
+            serde_json::from_slice(&stream.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(pending, serde_json::json!({"pending":123456}));
+        assert_eq!(
+            chunk(VPN, "invite").await.unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        service
+            .command(Action::Approve { code: 123456 })
+            .await
+            .unwrap();
+        let grant: Value = serde_json::from_slice(&stream.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(grant["recording"]["first"], 1);
+        assert!(!grant.to_string().contains(dir.0.to_str().unwrap()));
+        let key = grant["key"].as_str().unwrap();
+        assert_eq!(chunk(LAN, key).await.unwrap_err(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            viewer::chunk(state(), Path(2), headers(VPN, key))
+                .await
+                .unwrap_err(),
+            StatusCode::GONE
+        );
+        let a = chunk(VPN, key).await.unwrap();
+        let b = chunk(VPN, key).await.unwrap();
+        assert_eq!(
+            chunk(VPN, key).await.unwrap_err(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        drop(b);
+        assert_eq!(to_bytes(a.into_body(), bytes.len()).await.unwrap(), bytes);
+        service
+            .command(Action::Revoke { code: 123456 })
+            .await
+            .unwrap();
+        assert_eq!(chunk(VPN, key).await.unwrap_err(), StatusCode::FORBIDDEN);
+        assert!(stream.next().await.is_none());
+        let mut lan = viewer::watch(state(), headers(LAN, "invite"))
+            .await
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        let grant: Value = serde_json::from_slice(&lan.next().await.unwrap().unwrap()).unwrap();
+        let key = grant["key"].as_str().unwrap();
+        assert!(chunk(LAN, key).await.is_ok());
+        service.desk.lock().unwrap().close_share();
+        assert_eq!(chunk(LAN, key).await.unwrap_err(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -700,7 +934,7 @@ mod tests {
             vec![("DP-3".into(), Bytes::from_static(b"initial"))],
             Some(disk),
         );
-        service.desk.lock().unwrap().share.as_mut().unwrap().scene = Some(feed.clone());
+        service.desk.lock().unwrap().share.as_mut().unwrap().source = Source::Desktop(feed.clone());
         let open = viewer::watch(state(), headers(LAN, "invite"))
             .await
             .unwrap();

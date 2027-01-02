@@ -73,6 +73,17 @@ button svg,.line-icon { width:20px; height:20px; fill:none; stroke:currentColor;
 .fields,.network { display:grid; gap:14px; grid-template-columns:repeat(3,minmax(0,1fr)) }
 .network { grid-template-columns:minmax(0,1.35fr) minmax(0,1fr) }
 .admin label { display:grid; gap:7px; font-weight:520; font-size:13px; color:#c5d2e1 }
+.admin .check { display:flex; align-items:center; gap:10px; cursor:pointer }
+.check input { margin:0; width:16px; height:16px }
+.budget { margin-top:16px }
+.budget .unit { width:135px }
+#recordings form { display:grid; gap:13px }
+#recordings a { color:var(--cyan); font-size:13px; text-underline-offset:3px }
+#saved { font-size:13px; padding:12px; border-radius:9px; background:var(--field); margin-bottom:14px }
+#fileCount { color:var(--cyan) }
+#directory { user-select:all; margin:6px 0 0; overflow-wrap:anywhere }
+#fileHint { margin:14px 0 5px }
+#recordError { color:var(--yellow); overflow-wrap:anywhere }
 .admin input:not([type=checkbox],[type=radio]),select { width:100%; height:42px; font:14px/1.5 system-ui; font-variant-numeric:tabular-nums; color:var(--fg); border-color:#314253 }
 .admin input::placeholder { color:#8397ac }
 .admin input:enabled:hover,select:enabled:hover { border-color:#567086 }
@@ -189,6 +200,8 @@ meter::-moz-meter-bar { background:var(--cyan) }
 #pointer { position:absolute; top:0; left:0; will-change:transform }
 #waiting { text-align:center; padding:24px; width:min(100%,410px); overflow:auto; max-height:100% }
 #waiting h1 { font-size:23px }
+#gap { display:grid; place-items:center; height:100%; color:var(--muted); font-size:15px }
+#openFiles { margin-top:18px }
 #code { display:block; font-size:clamp(29px,6vw,45px); letter-spacing:5px; color:var(--cyan); margin:12px auto 0; user-select:text }
 #hint { margin-top:8px; text-wrap:balance }
 #retry { margin-top:20px; padding:8px 22px }

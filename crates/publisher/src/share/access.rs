@@ -64,7 +64,7 @@ impl Lan {
     }
 }
 
-/// The only durable state. An empty output list requests a fresh portal
+/// An empty output list requests a fresh portal
 /// choice on a portal desktop. A named-output desktop requires a selection.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +82,13 @@ pub(super) struct Settings {
 
     #[serde(default)]
     pub playback_disk_mib: u32,
+
+    #[serde(default = "default_recording_limit")]
+    pub recording_disk_mib: u32,
+}
+
+fn default_recording_limit() -> u32 {
+    2048
 }
 
 fn default_edge() -> u32 {
@@ -102,6 +109,7 @@ impl Default for Settings {
             max_edge: default_edge(),
             jpeg_quality: default_quality(),
             playback_disk_mib: 0,
+            recording_disk_mib: default_recording_limit(),
         }
     }
 }
@@ -111,7 +119,15 @@ impl Settings {
         u64::from(self.playback_disk_mib) * 1024 * 1024
     }
 
+    pub fn recording_limit(&self) -> u64 {
+        u64::from(self.recording_disk_mib) * 1024 * 1024
+    }
+
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.recording_disk_mib > 0,
+            "saved recordings need at least 1 MiB"
+        );
         if !self.origin.is_empty() {
             let name = self
                 .origin
@@ -196,6 +212,9 @@ impl Settings {
         }
         if let Some(mib) = update.playback_disk_mib {
             next.playback_disk_mib = mib;
+        }
+        if let Some(mib) = update.recording_disk_mib {
+            next.recording_disk_mib = mib;
         }
         if let Some(network) = update.auto_approve {
             next.auto_approve = match network.trim() {
@@ -458,6 +477,21 @@ mod tests {
     fn old_settings_keep_ram_only_and_disk_budget_is_explicit() {
         let old: Settings =
             toml::from_str("origin = 'https://desk.example'\noutputs = []\nfps = 1.0").unwrap();
+        assert_eq!(old.recording_limit(), 2_147_483_648);
+        assert!(matches!(
+            serde_json::from_str::<Action>(r#"{"command":"start"}"#).unwrap(),
+            Action::Start { record: false }
+        ));
+        assert!(
+            old.updated(
+                Update {
+                    recording_disk_mib: Some(0),
+                    ..Default::default()
+                },
+                None
+            )
+            .is_err()
+        );
         assert_eq!(
             (old.disk_limit(), old.max_edge, old.jpeg_quality),
             (0, 2560, 85)
@@ -466,6 +500,7 @@ mod tests {
             .updated(
                 Update {
                     playback_disk_mib: Some(2048),
+                    recording_disk_mib: Some(37),
                     jpeg_quality: Some(96),
                     max_edge: Some(3840),
                     ..Default::default()
@@ -475,6 +510,7 @@ mod tests {
             .unwrap();
         let saved: Settings = toml::from_str(&toml::to_string(&saved).unwrap()).unwrap();
         assert_eq!(saved.disk_limit(), 2_147_483_648);
+        assert_eq!(saved.recording_limit(), 37 * 1024 * 1024);
         let off = saved
             .updated(
                 Update {

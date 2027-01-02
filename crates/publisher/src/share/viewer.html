@@ -9,6 +9,7 @@
   <link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/app.css">
+  <script src="/recording.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body class="viewer">
@@ -39,8 +40,11 @@
       <p id="hint"></p>
       <strong id="code" hidden></strong>
       <button id="retry" class="primary" hidden>Reconnect</button>
+      <button id="openFiles" class="primary" hidden>Open recording files</button>
+      <input type="file" id="files" accept=".gcast" multiple hidden>
     </section>
     <div id="viewport" role="button" tabindex="0" aria-label="Hide player controls" hidden>
+      <div id="gap" role="status" hidden>Recording gap</div>
       <div id="screen" hidden>
         <canvas id="picture" aria-label="Shared screen"></canvas>
         <canvas id="pointer" aria-hidden="true" hidden></canvas>
@@ -77,7 +81,7 @@
     <dl>
       <div><dt>Play or pause</dt><dd>Space</dd></div>
       <div><dt>Skip 10 seconds</dt><dd>← &nbsp; →</dd></div>
-      <div><dt>Return to live</dt><dd>L</dd></div>
+      <div><dt id="liveShortcut">Return to live</dt><dd>L</dd></div>
       <div><dt>Pin a screen</dt><dd>1 – 8</dd></div>
       <div><dt>Follow focus</dt><dd>0</dd></div>
       <div><dt>Zoom in or out</dt><dd>+ &nbsp; −</dd></div>

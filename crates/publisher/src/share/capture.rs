@@ -26,6 +26,7 @@ use super::{
     access::{MAX_OUTPUTS, Settings},
     archive::{Archive, SharedArchive},
     history::History,
+    recording::{INTERVAL, Progress, Store},
 };
 use crate::{
     NativePipewireCapture, NativePipewireCaptureConfig, PipewireCursorSample, PortalCursorMode,
@@ -129,18 +130,20 @@ impl Feed {
 
 pub(super) struct Capture {
     pub feed: Feed,
+    pub recording: Option<Progress>,
     tasks: JoinSet<Result<()>>,
 }
 
 impl Capture {
     /// Open only the saved connectors, or use a fresh portal grant. Publish
     /// the invitation only once every selected stream has a real picture.
-    pub async fn open(settings: &Settings, state_dir: PathBuf) -> Result<Self> {
+    pub async fn open(settings: &Settings, state_dir: PathBuf, record: bool) -> Result<Self> {
         let encoding = Encoding {
             edge: settings.max_edge,
             quality: settings.jpeg_quality,
         };
         let archive = if let Some(limit) = NonZeroU64::new(settings.disk_limit()) {
+            let state_dir = state_dir.clone();
             Some(tokio::task::spawn_blocking(move || Archive::open(&state_dir, limit))
                 .await?.context("cannot open temporary playback in the settings directory, choose memory only or a filesystem supporting O_TMPFILE")?)
         } else {
@@ -211,6 +214,29 @@ impl Capture {
         .context("timed out waiting for the first screen pictures")??;
         let tx = Feed::new(screens, archive);
         let mut tasks = JoinSet::new();
+        let recording = if record {
+            let limit = settings.recording_limit();
+            let store =
+                tokio::task::spawn_blocking(move || Store::open(&state_dir, limit)).await??;
+            let history = tx.history.clone();
+            let now = Instant::now();
+            let progress = history
+                .lock()
+                .expect("history lock")
+                .start_recording(store, now)?;
+            tasks.spawn(async move {
+                let mut timer = tokio::time::interval_at((now + INTERVAL).into(), INTERVAL);
+                loop {
+                    timer.tick().await;
+                    if let Some(recorder) = &mut history.lock().expect("history lock").recorder {
+                        recorder.tick(Instant::now());
+                    }
+                }
+            });
+            Some(progress)
+        } else {
+            None
+        };
         if !settings.outputs.is_empty() && env::var_os("NIRI_SOCKET").is_some() {
             tasks.spawn(follow_focus(tx.clone()));
         }
@@ -218,7 +244,11 @@ impl Capture {
             tasks.spawn(pointers(index, source.cursor_latest.clone(), tx.clone()));
             tasks.spawn(pictures(index, source, tx.clone(), encoding));
         }
-        Ok(Self { feed: tx, tasks })
+        Ok(Self {
+            feed: tx,
+            recording,
+            tasks,
+        })
     }
 
     /// Losing a source ends the whole share. Dropping the set cancels all

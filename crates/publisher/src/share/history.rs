@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     archive::Extent,
     capture::{Scene, Screen},
+    recording::{Progress, Recorder, Store},
 };
 
 const BYTE_BUDGET: usize = 1024 * 1024 * 1024;
@@ -39,6 +40,7 @@ pub(super) struct History {
     disk_limit: u64,
     retained_disk: u64,
     file_bytes: u64,
+    pub recorder: Option<Recorder>,
 }
 
 /// A cursor sample holds only a revision. Superseding one monitor's JPEG
@@ -134,6 +136,7 @@ impl History {
             disk_limit,
             retained_disk: 0,
             file_bytes: 0,
+            recorder: None,
         }
     }
 
@@ -144,6 +147,13 @@ impl History {
             disk_bytes: self.file_bytes,
             retained_disk_bytes: self.retained_disk,
         }
+    }
+
+    pub fn start_recording(&mut self, store: Store, now: Instant) -> anyhow::Result<Progress> {
+        let recorder = Recorder::start(store, now, self.latest(), |i| self.live(i).clone())?;
+        let progress = recorder.progress.clone();
+        self.recorder = Some(recorder);
+        Ok(progress)
     }
 
     fn elapsed(&self, now: Instant) -> u64 {
@@ -170,6 +180,9 @@ impl History {
             return false;
         }
         let at = self.elapsed(now);
+        if let Some(recorder) = &mut self.recorder {
+            recorder.change(now, &scene, |i| self.pictures[i].live.clone());
+        }
         let sample = Sample { at, scene };
         self.bytes += sample.extra_bytes(self.samples.back());
         self.samples.push_back(sample);

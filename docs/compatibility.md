@@ -6,9 +6,17 @@ GlacialCast follows Semantic Versioning beginning with 1.0.
 
 `gcpub share` serves the settings page and player from the same executable.
 Viewers need a [supported browser](support-matrix.md#direct-browser-sharing).
-When upgrading, wait for the share to finish. A restart keeps settings,
-clears playback and invalidates invitations and approvals. Reopen the
+When upgrading, wait for the share to finish. A restart keeps settings
+and completed recordings, clears temporary playback and invalidates
+invitations and approvals. Reopen the
 desktop page with `gcpub share ui` and send a new invitation.
+
+The [recording format](architecture.md#persistent-browser-recordings)
+uses the magic `GCR1`. Use the same build for authoring, receiving and
+saving the standalone HTML player. Old settings default to a 2048 MiB
+recording budget. Capture only persists when explicitly requested on
+Start. Earlier services do not support recording commands or the new
+setting. Keep a copy of the matching offline player with archived files.
 
 ## Native streaming
 

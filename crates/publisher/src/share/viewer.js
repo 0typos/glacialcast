@@ -1,13 +1,14 @@
 'use strict';
 
 const el = id => document.getElementById(id);
-const invitation = location.hash.slice(1);
-history.replaceState(null, '', '/');
+const offline = location.protocol === 'file:';
+const invitation = offline ? '' : location.hash.slice(1);
+if (!offline) history.replaceState(null, '', '/');
 // A new invitation opened in this tab may be a fragment-only navigation.
 window.onhashchange = () => { if (location.hash) location.reload(); };
 const stage = el('stage'), screenBox = el('screen');
 const picture = el('picture'), cursor = el('pointer'), slider = el('seek');
-let state, key, stream, watchdog, loading, displayed, renderPending;
+let state, key, stream, watchdog, loading, displayed, renderPending, replay;
 const viewport = el('viewport'), shortcuts = el('shortcuts');
 let pin = null, selected = 0, dragging = false, feedbackTimer;
 let zoom = 1, panX = 0, panY = 0;
@@ -42,9 +43,17 @@ function clearPicture(keepRevision) {
 
 function end(title, hint) {
   stream?.abort();
+  replay?.close();
+  replay = null;
   clearTimeout(watchdog);
+  key = null;
+  resetView();
+  message(title, hint, '', Boolean(invitation));
+}
+
+function resetView() {
   clearPicture();
-  key = state = drawn = null;
+  state = drawn = null;
   dragging = false;
   lastClock = null;
   contacts.clear();
@@ -53,9 +62,9 @@ function end(title, hint) {
   shapes.length = buttons.length = 0;
   el('screens').replaceChildren(el('follow'));
   el('screens').hidden = el('playback').hidden = el('expand').hidden = true;
+  el('gap').hidden = true;
   controls(true);
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  message(title, hint, '', Boolean(invitation));
 }
 
 async function connect() {
@@ -96,6 +105,12 @@ async function connect() {
 function receive(next) {
   if (next.pending) {
     message('Waiting for approval', 'Match this code with the presenter.', String(next.pending));
+    return;
+  }
+  if (next.recording) {
+    if (next.key) key = next.key;
+    replay ??= new Recording();
+    replay.update(next.recording);
     return;
   }
   if (next.key) {
@@ -142,7 +157,7 @@ function choose(updateTabs = true) {
     });
     if (pin === null) buttons[selected]?.scrollIntoView({block:'nearest', inline:'nearest'});
   }
-  if (!loading && displayed !== state.screens[index].revision) loadPicture();
+  if (el('gap').hidden && !loading && displayed !== state.screens[index].revision) loadPicture();
   if (!renderPending) renderPending = requestAnimationFrame(drawPointer);
 }
 
@@ -152,10 +167,14 @@ async function loadPicture() {
   const request = loading = new AbortController();
   const revision = state.screens[selected].revision;
   try {
-    const response = await post('/frame/' + selected + '/' + revision, key, request.signal);
-    if (response.status === 410) return;
-    if (!response.ok) throw new Error();
-    const frame = await createImageBitmap(await response.blob());
+    let blob = state.screens[selected].blob;
+    if (!blob) {
+      const response = await post('/frame/' + selected + '/' + revision, key, request.signal);
+      if (response.status === 410) return;
+      if (!response.ok) throw new Error();
+      blob = await response.blob();
+    }
+    const frame = await createImageBitmap(blob);
     if (!request.signal.aborted) {
       picture.width = frame.width;
       picture.height = frame.height;
@@ -167,7 +186,10 @@ async function loadPicture() {
     }
     frame.close();
   } catch {
-    if (!request.signal.aborted) end('Picture unavailable', 'Reconnect to resume viewing.');
+    if (!request.signal.aborted) {
+      if (replay) replay.damaged();
+      else end('Picture unavailable', 'Reconnect to resume viewing.');
+    }
   } finally {
     if (loading === request) {
       loading = null;
@@ -290,7 +312,7 @@ function showPosition(at, oldest, now) {
   text('time', position);
   text('total', total);
   text('behind', state.paused ? 'Paused' : '−' + delay);
-  el('behind').hidden = state.live;
+  el('behind').hidden = state.live || Boolean(replay && !replay.range.follow && !state.paused);
 }
 
 let lastClock;
@@ -306,7 +328,10 @@ function updateTime() {
   slider.max = Math.max(oldest + 1, now);
   slider.value = position;
   showPosition(position, oldest, now);
-  text('live', live ? 'Live' : 'Go live');
+  const archive = replay && !replay.range.follow;
+  text('live', archive ? 'Replay' : live ? 'Live' : 'Go live');
+  text('liveShortcut', archive ? 'Restart recording' : 'Return to live');
+  el('live').title = archive ? 'Restart recording (L)' : 'Return to live (L)';
   el('live').setAttribute('aria-pressed', live);
   el('playIcon').setAttribute('d', paused ? 'M6 4L20 12L6 20Z' : 'M6 4h4v16H6zm8 0h4v16h-4z');
   el('pause').title = (paused ? 'Play' : 'Pause') + ' (Space)';
@@ -317,6 +342,10 @@ function updateTime() {
 
 let commands = Promise.resolve();
 function seek(at, paused = false) {
+  if (replay) {
+    replay.seek(at, paused);
+    return;
+  }
   const session = stream;
   commands = commands.then(async () => {
     if (session.signal.aborted) return;
@@ -334,10 +363,13 @@ function skip(ms) {
 
 el('retry').onclick = connect;
 el('follow').onclick = () => { pin = null; choose(); };
-el('pause').onclick = () => seek(state.position, !state.paused);
+el('pause').onclick = () => {
+  if (replay && !replay.range.follow && state.position >= state.now) seek(state.oldest);
+  else seek(state.position, !state.paused);
+};
 el('back').onclick = () => skip(-10000);
 el('forward').onclick = () => skip(10000);
-el('live').onclick = () => seek(null);
+el('live').onclick = () => seek(replay && !replay.range.follow ? state.oldest : null);
 slider.onpointerdown = () => { dragging = true; };
 slider.oninput = () => {
   dragging = true;
@@ -448,5 +480,34 @@ document.addEventListener('keydown', event => {
   event.preventDefault();
 });
 new ResizeObserver(fit).observe(stage);
-window.onpagehide = () => end('Viewing paused', 'Reconnect to continue.');
-connect();
+window.onpagehide = () => end('Viewing paused', offline ? 'Open the files again to continue.' : 'Reconnect to continue.');
+if (offline) {
+  message('Open a recording', 'Choose one or more numbered .gcast files from the same share. Files stay on this device.');
+  el('openFiles').hidden = false;
+  el('openFiles').onclick = () => el('files').click();
+  el('files').onchange = async event => {
+    const files = new Map();
+    try {
+      for (const file of event.target.files) {
+        const n = Number(file.name.slice(0,10));
+        requireRecording(/^\d{10}\.gcast$/.test(file.name) && n > 0 && n <= 4294967295 && !files.has(n));
+        files.set(n,file);
+      }
+      if (!files.size) return;
+      requireRecording(files.size <= 1000000);
+      end('Opening recording…', '');
+      key = 'offline';
+      pin = null;
+      selected = 0;
+      resetZoom();
+      const player = replay = new Recording(files);
+      el('openFiles').disabled = true;
+      await player.open();
+    } catch {
+      end('Unable to open recording', 'Choose complete, unmodified files from one recording folder.');
+    } finally {
+      el('openFiles').disabled = false;
+      event.target.value = '';
+    }
+  };
+} else connect();

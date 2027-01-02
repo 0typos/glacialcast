@@ -4,6 +4,7 @@
 |----|----------|------------|-----------|-----------------|----------|
 | P1 | Start idle at login. Share selected screens by invitation. Auto-approve the configured LAN. Follow keyboard focus until pinned. All admitted viewers can rewind the current share within a storage budget. | firm | 5 | 2027-01-01 | [P1 eye test](#p1-eye-test) |
 | P2 | Lead with `uv run scripts/install.py` for a no-sudo user install from source or an extracted archive. Keep RPM and DEB available. | firm | 0 | 2027-01-02 | [P2 eye test](#p2-eye-test) |
+| P3 | Save independent two-second files on request. Preserve focus, all screens and pointer motion for a browser. Allow one-way file delivery and optional MP4 or DASH export. | firm | 0 | 2027-01-02 | [P3 eye test](#p3-eye-test) |
 
 ## P1 eye test
 
@@ -11,7 +12,7 @@ The user service starts idle. Only the viewer listener is behind the local
 HTTPS proxy. Each browser needs the current invitation. Browsers on the
 configured LAN join immediately. Other allowed viewers display a code to
 match with the presenter. The desktop page and CLI control the same service.
-Settings persist. Invitations, approvals and pictures last only for the share.
+Settings persist. Invitations, approvals and temporary playback last only for the share.
 The publisher keeps changes in memory by default. The presenter can set
 a temporary disk budget for earlier pictures. Neither mode imposes a time
 limit. A browser joining at 10:20 can replay from 10:00 if the share and
@@ -49,3 +50,14 @@ Run the same command at either root. A checkout builds the publisher.
 An extracted archive uses its bundled binary without a Rust toolchain.
 Both install the browser service for the desktop user and leave running
 shares alone. Package installs continue to use the system package manager.
+
+## P3 eye test
+
+Start with **Record this share** checked. Deliver file 3 before file 1.
+A browser approved on the receiving host can watch file 3 immediately,
+rewind to file 1 when it arrives, and see a gap where file 2 belongs.
+Deliver file 2 while paused in the gap. Its picture appears without moving
+the playhead. Pin a different screen and return to Follow. The original
+publisher can stop and the saved files still play offline. Start a new
+share normally and confirm it creates no recording. Only the publisher's
+managed files rotate against the combined byte limit.

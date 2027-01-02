@@ -56,6 +56,16 @@
             <p class="muted">Viewers can rewind to before they joined. Stopping clears playback for everyone.</p>
           </section>
           <section>
+            <h2><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/></svg>Recording</h2>
+            <label class="check"><input id="record" type="checkbox" autocomplete="off">Record this share</label>
+            <p class="muted">Save all shared screens, focus and pointer motion in unencrypted two-second files. Files remain after you stop.</p>
+            <div class="row budget">
+              <label for="recordingSize">All saved recordings</label>
+              <span class="unit"><input id="recordingSize" type="number" min="1" max="4294967295" value="2048" required><span>MiB</span></span>
+            </div>
+            <p class="muted">New recordings replace the oldest saved files at this limit.</p>
+          </section>
+          <section>
             <h2><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3.5 5v6c0 5 3.5 9 8.5 11 5-2 8.5-6 8.5-11V5zM8 12l3 3 5-6"/></svg>Access</h2>
             <div class="network">
               <label>Viewer address<input id="origin" type="url" autocomplete="off" placeholder="https://desk.example" required></label>
@@ -83,6 +93,21 @@
         <section>
           <div class="row"><h2><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 21v-2a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v2m20 0v-2a5 5 0 0 0-4-5m-2-11a4 4 0 0 1 0 8M12.5 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0Z"/></svg>Viewers</h2><span id="count">0</span></div>
           <div id="viewers" aria-live="polite">No viewers connected.</div>
+        </section>
+        <section id="recordings">
+          <h2><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h7l2 3h9v12H3zM10 11l5 3-5 3z"/></svg>Saved files</h2>
+          <div id="saved" hidden>
+            <strong id="fileCount"></strong>
+            <p id="directory"></p>
+            <p id="recordError" role="alert"></p>
+          </div>
+          <form id="replay">
+            <label>Recording folder<input id="folder" autocomplete="off" placeholder="/path/to/one/recording" required></label>
+            <label class="check"><input id="followFiles" type="checkbox" autocomplete="off">Follow incoming files</label>
+            <button id="playFolder" disabled>Share recording</button>
+          </form>
+          <p class="muted" id="fileHint">Share a folder with the same access rules, or open files offline.</p>
+          <a href="/player.html" download="GlacialCast.html">Download offline player</a>
         </section>
       </aside>
     </div>

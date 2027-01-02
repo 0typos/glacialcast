@@ -15,14 +15,18 @@ use axum::{
 use base64::{Engine, prelude::BASE64_STANDARD};
 use futures_util::stream;
 use serde_json::{Value, json};
-use tokio::{sync::watch, time::sleep};
+use tokio::{
+    sync::{OwnedSemaphorePermit, watch},
+    time::sleep,
+};
 
 use super::{
     access::{Admission, matches_secret, private_peer},
     archive::SharedArchive,
     history::{Picture, Playhead, Seek, View},
+    recording::Replay,
     secret,
-    service::{Service, bearer, single},
+    service::{Desktop, Service, Source, bearer, single},
 };
 use crate::CursorBitmap;
 
@@ -44,6 +48,69 @@ fn peer(headers: &HeaderMap, origin: &str) -> Option<IpAddr> {
     private_peer(ip).then_some(ip)
 }
 
+fn authorized<'a>(desk: &'a Desktop, headers: &HeaderMap) -> Result<&'a Source, StatusCode> {
+    let ip = peer(headers, &desk.settings.origin).ok_or(StatusCode::FORBIDDEN)?;
+    let key = bearer(headers).ok_or(StatusCode::FORBIDDEN)?;
+    let share = desk
+        .share
+        .as_ref()
+        .filter(|s| s.audience.can_fetch(key, ip))
+        .ok_or(StatusCode::FORBIDDEN)?;
+    Ok(&share.source)
+}
+
+/// A grant must still cover this exact folder and file after disk I/O.
+fn recording(service: &Service, headers: &HeaderMap) -> Result<Arc<Replay>, StatusCode> {
+    let desk = service.desk.lock().expect("desktop lock");
+    let Source::Recording(files) = authorized(&desk, headers)? else {
+        return Err(StatusCode::GONE);
+    };
+    Ok(files.clone())
+}
+
+/// Keep the permit until the transport releases the final byte slice, even
+/// when a slow client stalls or disconnects during a blocking read.
+struct FileResponse {
+    data: Bytes,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for FileResponse {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+pub(super) async fn chunk(
+    State(service): State<Arc<Service>>,
+    Path(number): Path<u32>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let files = recording(&service, &headers)?;
+    let permit = files
+        .reads
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let reader = files.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        reader.read(number).map(|data| {
+            Bytes::from_owner(FileResponse {
+                data,
+                _permit: permit,
+            })
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::GONE)?;
+    let current = recording(&service, &headers)?;
+    if !Arc::ptr_eq(&files, &current) || !current.current(number, &bytes) {
+        return Err(StatusCode::GONE);
+    }
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
+}
+
 /// Keep disk access outside both the admission and the history lock.
 fn lookup(
     service: &Service,
@@ -52,14 +119,9 @@ fn lookup(
     revision: u64,
 ) -> Result<(Picture, Option<SharedArchive>), StatusCode> {
     let desk = service.desk.lock().expect("desktop lock");
-    let ip = peer(headers, &desk.settings.origin).ok_or(StatusCode::FORBIDDEN)?;
-    let key = bearer(headers).ok_or(StatusCode::FORBIDDEN)?;
-    let share = desk
-        .share
-        .as_ref()
-        .filter(|s| s.audience.can_fetch(key, ip))
-        .ok_or(StatusCode::FORBIDDEN)?;
-    let feed = share.scene.as_ref().ok_or(StatusCode::GONE)?;
+    let Source::Desktop(feed) = authorized(&desk, headers)? else {
+        return Err(StatusCode::GONE);
+    };
     let picture = feed
         .history
         .lock()
@@ -118,7 +180,9 @@ pub(super) async fn seek(
             b.admission != Admission::Pending && b.address == ip && matches_secret(key, &b.key)
         })
         .ok_or(StatusCode::FORBIDDEN)?;
-    let feed = share.scene.as_ref().ok_or(StatusCode::GONE)?;
+    let Source::Desktop(feed) = &share.source else {
+        return Err(StatusCode::GONE);
+    };
     browser.playhead = feed
         .history
         .lock()
@@ -146,8 +210,11 @@ pub(super) async fn watch(
             .as_mut()
             .filter(|s| matches_secret(link, &s.invitation))
             .ok_or(StatusCode::FORBIDDEN)?;
-        let feed = share.scene.as_ref().ok_or(StatusCode::FORBIDDEN)?;
-        let updates = feed.updates.subscribe();
+        let updates = match &share.source {
+            Source::Starting => return Err(StatusCode::FORBIDDEN),
+            Source::Desktop(feed) => feed.updates.subscribe(),
+            Source::Recording(_) => service.changed.subscribe(),
+        };
         share
             .audience
             .join(code, ip, key.clone(), lan, Instant::now())
@@ -216,7 +283,15 @@ impl Connection {
             if browser.admission == Admission::Pending {
                 return Some(line(json!({"pending":browser.code})));
             }
-            let history = share.scene.as_ref()?.history.lock().expect("history lock");
+            if let Source::Recording(files) = &share.source {
+                let mut message = json!({"recording":files.window()});
+                if !self.admitted {
+                    message["key"] = json!(self.key);
+                    self.admitted = true;
+                }
+                return Some(line(message));
+            }
+            let history = share.feed()?.history.lock().expect("history lock");
             (
                 history.view(Instant::now(), browser.playhead),
                 browser.playhead,

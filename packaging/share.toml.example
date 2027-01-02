@@ -20,6 +20,13 @@ jpeg_quality = 85
 # share. For example, 2048 allows up to 2 GiB of temporary JPEG data.
 playback_disk_mib = 0
 
+# --recording-disk-mib bounds completed files across saved shares, in MiB.
+# Only "gcpub share start --record" saves files. The choice resets on Stop.
+# "share copy" and "share replay" take one recording folder per invocation.
+# Use --follow to watch for incoming files. "share player" writes an offline
+# HTML player. "share export --format mp4" or "dash" needs FFmpeg.
+recording_disk_mib = 2048
+
 # Optional. Omit for manual approval or pass --auto-approve off.
 # Only valid invitations from this private IPv4 subnet join automatically.
 # auto_approve = "192.168.1.0/24"

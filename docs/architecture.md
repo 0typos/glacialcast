@@ -81,6 +81,56 @@ independently. The pointer and picture share a coordinate system. A paused
 or delayed playhead clamps to the retained interval. Requests for evicted
 revisions fail. New viewers can rewind to the same point as earlier ones.
 
+### Persistent browser recordings
+
+Recording is a per-start choice. The ordinary live path still sends only
+the chosen JPEG and streams focus and cursor events separately. An enabled
+recorder observes accepted timeline changes. Before applying a change on
+an interval boundary it seals the previous file, then seeds the next with
+every output's picture, focus and pointer state. A two-second timer also
+closes files on idle desktops. The timeline shares immutable image and
+cursor buffers with the writer. Up to two sealed files wait behind a
+blocking write. A full queue or failed write stops recording and surfaces
+a local error. Stop retires access before draining the last short interval.
+
+One writer owns the private `recordings` directory and a new UUID folder
+per session. Files are synchronized in a same-directory temporary file
+then renamed without replacing an existing name. Rotation uses the total
+bytes of completed files across those sessions. It verifies the file and
+session before removing the oldest data. Temporary rewind, imported
+folders and exported copies are independent of this limit.
+
+Each `GCR1` file contains the following fields in order.
+
+| Field | Representation |
+| --- | --- |
+| Header | ASCII `GCR1`, then an unsigned 32-bit little-endian JSON length |
+| Index | UTF-8 JSON with `session`, one-based `number`, `duration` in ms, `screens`, `focus` and `shapes` |
+| Pictures | Concatenated baseline JPEG bytes in screen order, then timestamp order within each screen |
+| Checksum | 32 raw SHA-256 bytes over everything before the checksum |
+
+The time origin is `(number - 1) * 2000` ms. Duration is 1–2000 ms.
+Each screen has a unique name, pictures with `at` and byte `length`, and
+pointers with `at`, optional `[x,y,source_width,source_height]` position
+and optional shape index. A null position hides the pointer. Shapes store
+width, height, hotspot x and y, and base64 RGBA pixels. Focus entries
+are `[at, screen_index_or_null]`. Indices start at zero. Each timeline
+starts at zero, in nondecreasing milliseconds strictly below duration.
+The last value at a timestamp wins. Maximums are 64 MiB per file, 4 MiB
+for its index, eight screens, 4096 entries per timeline, 4096 shapes,
+4096 pixels per picture edge and 512 pixels per cursor edge.
+
+A receiver indexes one trusted folder, pinning the session and screen
+order. It validates numbered regular files and tracks replacements.
+Following rescans every second. Approved `/watch` responses describe the
+available time range. Only an admitted browser with the matching grant
+and address can POST to `/chunk/{number}`. The handler rechecks the file
+and grant after I/O. Two outstanding file responses are allowed per
+replay. Each viewer fetches the active file and one ahead, checks the
+bytes and runs its own playback clock. It clears stale pixels for gaps.
+The [offline player](recordings.md) uses the same parser and controls
+with local file selection. FFmpeg runs only on explicit video export.
+
 ## Native trust model
 
 The relay is an untrusted store-and-forward peer. It may be malicious: it can

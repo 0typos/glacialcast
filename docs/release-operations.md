@@ -27,7 +27,10 @@ For a first install, follow the [desktop setup guide](internet-deployment.md#ins
 The desktop runs `glacialcast-share.service` behind its local HTTPS proxy.
 Viewers need only a browser. Before upgrading, check `gcpub share status`
 and let any active share finish. Restarting the service invalidates the
-current link and clears playback. Settings survive the restart.
+current link and clears temporary playback. Settings and completed
+[recordings](recordings.md) survive the restart. Use the same build for
+the service and CLI. A newly installed CLI will refuse to record with
+an older service.
 
 For a user install, run `uv run scripts/install.py` again from the new
 checkout or extracted archive. It updates the publisher and stock user

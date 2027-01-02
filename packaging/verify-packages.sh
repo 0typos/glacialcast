@@ -106,6 +106,7 @@ check_client() {
     /usr/share/doc/gcpub/README.md \
     /usr/share/doc/gcpub/docs/internet-deployment.md \
     /usr/share/doc/gcpub/docs/native-streaming.md \
+    /usr/share/doc/gcpub/docs/recordings.md \
     /usr/share/doc/gcpub/share.toml.example \
     /usr/share/doc/gcpub/packaging/share.toml.example
   for library in pipewire 'libstdc++' gbm; do

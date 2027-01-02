@@ -50,6 +50,20 @@ exit. This does not guarantee secure erasure. Use memory only if that
 storage is unsuitable. A screen lock can hide current pixels while older
 pictures remain available. Use Stop to end access before leaving the desktop.
 
+**Record this share** and `gcpub share start --record` save plaintext
+files with all selected screens, pointer shapes, motion and focus. Saved
+files survive Stop and restart even when temporary playback uses memory
+only. An admitted folder viewer can retain entire files for every screen.
+Stopping the publisher cannot revoke transferred files, offline playback,
+video exports or independent invitations at a receiver.
+
+Use a private transfer path and trusted writers. A file checksum detects
+copy damage but does not authenticate its sender. Never serve a recording
+directory directly from the proxy. Obtain the offline HTML player from
+your installed publisher, separately from incoming data. Set a separate
+retention policy for copies and exports. See the
+[recording guide](docs/recordings.md).
+
 ## Native security boundary
 
 The publisher and approved viewer device are trusted with plaintext. The relay
@@ -128,8 +142,8 @@ These are design limits rather than vulnerabilities:
 - **Viewer identity is per device.** Copying private identity state copies the
   device's authority. Automated identity synchronization and encrypted backup
   are not part of 1.0.
-- **Audio, remote input, and offline recordings are absent.** Findings premised
-  on those unsupported features are outside the current boundary.
+- **Native streaming has no audio, remote input, or offline recording.**
+  Saved files belong to [direct browser sharing](#direct-browser-sharing).
 
 ## Cryptography
 
